@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     default_model: str = "gpt-4o-mini"
 
     # Database
-    database_url: str = "postgresql+asyncpg://orch_user:orch_pass@localhost:5432/agent_orchestrator"
+    database_url: str = "postgresql+asyncpg://orch_user:orch_pass@localhost:5433/agent_orchestrator"
 
     # Redis
     redis_url: str = "redis://localhost:6379/0"

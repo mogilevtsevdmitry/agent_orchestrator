@@ -1,0 +1,244 @@
+"""Tests for SequentialExecutor."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from libs.domain.enums import RunStatus, StepStatus
+from libs.engine.executor import ExecutionError, SequentialExecutor
+from libs.runtime.llm_models import LLMError, LLMResponse, LLMUsage
+
+
+def _make_run(run_id: str = "run-1", status: str = "created") -> MagicMock:
+    run = MagicMock()
+    run.id = run_id
+    run.status = status
+    run.updated_at = None
+    return run
+
+
+def _make_step(
+    step_id: str = "step-1",
+    run_id: str = "run-1",
+    agent_name: str = "developer",
+    instruction: str = "Write hello world",
+    status: str = "pending",
+    order: int = 0,
+) -> MagicMock:
+    step = MagicMock()
+    step.id = step_id
+    step.run_id = run_id
+    step.agent_name = agent_name
+    step.instruction = instruction
+    step.status = status
+    step.order = order
+    step.output_data = None
+    step.error = None
+    step.started_at = None
+    step.completed_at = None
+    return step
+
+
+def _make_agent(name: str = "developer") -> MagicMock:
+    from libs.domain.schemas import AgentSchema, ModelProfile
+
+    return AgentSchema(
+        name=name,
+        capabilities=["coding"],
+        model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=4096),
+    )
+
+
+def _make_llm_response(content: str = "Hello, World!") -> LLMResponse:
+    return LLMResponse(
+        content=content,
+        model="gpt-4o-mini",
+        usage=LLMUsage(
+            tokens_in=50,
+            tokens_out=20,
+            cost=0.001,
+            provider="openai",
+            model="gpt-4o-mini",
+        ),
+        finish_reason="stop",
+    )
+
+
+@pytest.fixture
+def session() -> AsyncMock:
+    s = AsyncMock()
+    s.add = MagicMock()
+    s.flush = AsyncMock()
+    s.commit = AsyncMock()
+    return s
+
+
+@pytest.fixture
+def llm_service() -> AsyncMock:
+    svc = AsyncMock()
+    svc.complete = AsyncMock(return_value=_make_llm_response())
+    return svc
+
+
+@pytest.fixture
+def context_builder() -> MagicMock:
+    from libs.runtime.llm_models import LLMMessage
+
+    cb = MagicMock()
+    cb.build.return_value = [LLMMessage(role="user", content="Write hello world")]
+    return cb
+
+
+@pytest.mark.asyncio
+async def test_execute_run_single_step(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.COMPLETED
+    assert step.status == StepStatus.COMPLETED
+    assert step.output_data == {"content": "Hello, World!"}
+    llm_service.complete.assert_awaited_once()
+    session.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_execute_run_multiple_steps(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    steps = [
+        _make_step(step_id="s1", order=0, instruction="Step 1"),
+        _make_step(step_id="s2", order=1, instruction="Step 2"),
+        _make_step(step_id="s3", order=2, instruction="Step 3"),
+    ]
+    agents = {"developer": _make_agent()}
+
+    llm_service.complete = AsyncMock(
+        side_effect=[
+            _make_llm_response("Result 1"),
+            _make_llm_response("Result 2"),
+            _make_llm_response("Result 3"),
+        ]
+    )
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=steps),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.COMPLETED
+    for s in steps:
+        assert s.status == StepStatus.COMPLETED
+    assert llm_service.complete.await_count == 3
+    # Context builder called for each step
+    assert context_builder.build.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_execute_run_agent_not_found(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step(agent_name="nonexistent")
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert "nonexistent" in step.error
+
+
+@pytest.mark.asyncio
+async def test_execute_run_llm_error(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    llm_service.complete = AsyncMock(side_effect=LLMError("API error"))
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert step.error == "API error"
+
+
+@pytest.mark.asyncio
+async def test_execute_run_not_found(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+) -> None:
+    executor = SequentialExecutor(session, llm_service)
+
+    with patch.object(executor, "_get_run", return_value=None):
+        await executor.execute_run("nonexistent", {})
+
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_run_saves_ledger_and_artifacts(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    # session.add called for: LedgerEvent + Artifact + all Events
+    add_calls = session.add.call_args_list
+    assert len(add_calls) >= 2  # at least ledger + artifact
+
+
+def test_execution_error_is_exception() -> None:
+    err = ExecutionError("test")
+    assert isinstance(err, Exception)
+    assert str(err) == "test"

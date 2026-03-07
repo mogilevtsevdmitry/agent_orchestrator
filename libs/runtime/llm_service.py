@@ -1,0 +1,86 @@
+"""LLM Service — wrapper over LiteLLM for unified model calls."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import litellm
+
+from libs.domain.config import Settings, get_settings
+from libs.runtime.llm_models import (
+    AuthError,
+    LLMMessage,
+    LLMResponse,
+    LLMUsage,
+    RateLimitError,
+)
+from libs.runtime.llm_models import TimeoutError as LLMTimeoutError
+
+
+class LLMService:
+    """Unified LLM client using LiteLLM SDK."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        # Point LiteLLM at proxy if configured
+        if self.settings.litellm_api_base:
+            litellm.api_base = self.settings.litellm_api_base
+        if self.settings.litellm_api_key:
+            litellm.api_key = self.settings.litellm_api_key
+
+    async def complete(
+        self,
+        messages: list[LLMMessage],
+        model: str | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        """Call LLM via LiteLLM and return normalized response with usage."""
+        model_name = model or self.settings.default_model
+        formatted_messages = [{"role": m.role, "content": m.content} for m in messages]
+
+        try:
+            response = await litellm.acompletion(
+                model=model_name,
+                messages=formatted_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            )
+        except litellm.RateLimitError as e:
+            raise RateLimitError(str(e), provider=model_name) from e
+        except litellm.Timeout as e:
+            raise LLMTimeoutError(str(e), provider=model_name) from e
+        except litellm.AuthenticationError as e:
+            raise AuthError(str(e), provider=model_name) from e
+
+        # Extract usage
+        usage_data = response.usage  # type: ignore[union-attr]
+        tokens_in = getattr(usage_data, "prompt_tokens", 0) or 0
+        tokens_out = getattr(usage_data, "completion_tokens", 0) or 0
+
+        # Extract cost from LiteLLM's hidden params
+        cost = 0.0
+        try:
+            cost = litellm.completion_cost(completion_response=response)
+        except Exception:
+            pass
+
+        content = response.choices[0].message.content or ""  # type: ignore[union-attr]
+        finish_reason = response.choices[0].finish_reason or ""  # type: ignore[union-attr]
+
+        usage = LLMUsage(
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost=cost,
+            provider=model_name.split("/")[0] if "/" in model_name else "litellm",
+            model=model_name,
+        )
+
+        return LLMResponse(
+            content=content,
+            usage=usage,
+            model=model_name,
+            finish_reason=finish_reason,
+        )

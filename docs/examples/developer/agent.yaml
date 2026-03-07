@@ -1,0 +1,18 @@
+name: developer
+description: "Software developer agent that writes clean, tested code"
+capabilities:
+  - coding
+  - testing
+  - review
+model_profile:
+  model_name: gpt-4o-mini
+  temperature: 0.3
+  max_tokens: 4096
+tool_grants:
+  - file_write
+  - file_read
+  - shell_execute
+policies:
+  max_tokens_per_step: 8000
+  allowed_paths:
+    - "workspace/"

@@ -1,0 +1,13 @@
+name: reviewer
+description: "Code reviewer agent that provides thorough feedback"
+capabilities:
+  - review
+  - analysis
+model_profile:
+  model_name: gpt-4o-mini
+  temperature: 0.2
+  max_tokens: 2048
+tool_grants:
+  - file_read
+policies:
+  max_tokens_per_step: 5000
