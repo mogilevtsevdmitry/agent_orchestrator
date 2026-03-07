@@ -1,0 +1,24 @@
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+  - model_name: claude-sonnet
+    litellm_params:
+      model: anthropic/claude-sonnet-4-20250514
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: cheap-model
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+litellm_settings:
+  num_retries: 3
+  request_timeout: 120
+  fallbacks: [{"claude-sonnet": ["gpt-4o-mini"]}]
+  drop_params: true
+
+router_settings:
+  routing_strategy: "cost-based-routing"

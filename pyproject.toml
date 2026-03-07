@@ -18,7 +18,7 @@ dependencies = [
     # LLM
     "litellm>=1.40",
     # CLI
-    "typer[all]>=0.12",
+    "typer>=0.12",
     "rich>=13.0",
     # Task queue
     "celery[redis]>=5.3",

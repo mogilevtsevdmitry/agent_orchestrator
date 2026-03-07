@@ -1,0 +1,52 @@
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Core
+    orchestrator_root_dir: Path = Path.home() / ".agent_orchestrator"
+    default_model: str = "gpt-4o-mini"
+
+    # Database
+    database_url: str = "postgresql+asyncpg://orch_user:orch_pass@localhost:5432/agent_orchestrator"
+
+    # Redis
+    redis_url: str = "redis://localhost:6379/0"
+
+    # LiteLLM
+    litellm_api_base: str = "http://localhost:4000"
+    litellm_api_key: str = ""
+
+    @field_validator("orchestrator_root_dir", mode="before")
+    @classmethod
+    def expand_root_dir(cls, v: str | Path) -> Path:
+        return Path(v).expanduser().resolve()
+
+    @property
+    def agents_dir(self) -> Path:
+        return self.orchestrator_root_dir / "agents"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.orchestrator_root_dir / "storage" / "artifacts"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.orchestrator_root_dir / "storage" / "logs"
+
+    def ensure_dirs(self) -> None:
+        """Create all required directories if they don't exist."""
+        for d in [self.agents_dir, self.artifacts_dir, self.logs_dir]:
+            d.mkdir(parents=True, exist_ok=True)
+
+
+def get_settings() -> Settings:
+    return Settings()
