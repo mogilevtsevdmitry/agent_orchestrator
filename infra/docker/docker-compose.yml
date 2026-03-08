@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: orch_user
       POSTGRES_PASSWORD: orch_pass
     ports:
-      - "5433:5432"
+      - "54332:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

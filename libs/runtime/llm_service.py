@@ -18,11 +18,17 @@ from libs.runtime.llm_models import TimeoutError as LLMTimeoutError
 
 
 class LLMService:
-    """Unified LLM client using LiteLLM SDK."""
+    """Unified LLM client using LiteLLM SDK.
+
+    LiteLLM routes calls directly to providers (OpenAI, Anthropic, etc.)
+    using their API keys from environment variables.
+    No proxy server required — just set OPENAI_API_KEY / ANTHROPIC_API_KEY.
+    Optionally, set LITELLM_API_BASE to use a LiteLLM proxy.
+    """
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        # Point LiteLLM at proxy if configured
+        # Point LiteLLM at proxy only if explicitly configured
         if self.settings.litellm_api_base:
             litellm.api_base = self.settings.litellm_api_base
         if self.settings.litellm_api_key:

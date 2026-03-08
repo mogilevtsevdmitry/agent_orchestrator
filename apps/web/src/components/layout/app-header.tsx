@@ -1,0 +1,78 @@
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { Sun, Moon, Monitor, Check } from "lucide-react";
+import { useHealth } from "@/hooks/use-health";
+import { useTheme } from "@/hooks/use-theme";
+import { BreadcrumbNav } from "./breadcrumb-nav";
+import { cn } from "@/lib/utils";
+
+type Theme = "light" | "dark" | "system";
+
+const themeOptions: { value: Theme; label: string; icon: typeof Sun }[] = [
+  { value: "light", label: "Light", icon: Sun },
+  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: Monitor },
+];
+
+function ThemeIcon({ theme }: { theme: Theme }) {
+  if (theme === "light") return <Sun className="h-4 w-4" />;
+  if (theme === "dark") return <Moon className="h-4 w-4" />;
+  return <Monitor className="h-4 w-4" />;
+}
+
+export function AppHeader() {
+  const health = useHealth();
+  const { theme, setTheme } = useTheme();
+  const isHealthy = health.data?.status === "ok" || health.data?.status === "healthy";
+
+  return (
+    <header className="h-14 border-b border-border flex items-center justify-between px-6 bg-background flex-shrink-0">
+      <BreadcrumbNav />
+      <div className="flex items-center gap-3">
+        {/* Health indicator */}
+        <div className="flex items-center gap-1.5" title={health.isLoading ? "Checking health..." : isHealthy ? "System healthy" : "System unhealthy"}>
+          <span
+            className={cn(
+              "h-2 w-2 rounded-full",
+              health.isLoading ? "bg-zinc-400" : isHealthy ? "bg-emerald-500" : "bg-red-500"
+            )}
+          />
+          <span className="text-xs text-muted-foreground hidden sm:block">
+            {health.isLoading ? "Checking..." : isHealthy ? "Healthy" : "Unhealthy"}
+          </span>
+        </div>
+
+        {/* Theme toggle */}
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger asChild>
+            <button className="rounded-lg p-2 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
+              <ThemeIcon theme={theme} />
+            </button>
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content
+              align="end"
+              className="z-50 min-w-[140px] rounded-lg border border-border bg-card p-1 shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95"
+            >
+              {themeOptions.map((option) => {
+                const Icon = option.icon;
+                return (
+                  <DropdownMenu.Item
+                    key={option.value}
+                    onClick={() => setTheme(option.value)}
+                    className="flex items-center justify-between gap-2 rounded-md px-3 py-2 text-sm cursor-pointer hover:bg-muted outline-none"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Icon className="h-4 w-4" />
+                      {option.label}
+                    </span>
+                    {theme === option.value && <Check className="h-3.5 w-3.5 text-primary" />}
+                  </DropdownMenu.Item>
+                );
+              })}
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+      </div>
+    </header>
+  );
+}

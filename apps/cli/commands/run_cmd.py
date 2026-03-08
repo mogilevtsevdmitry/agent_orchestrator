@@ -79,7 +79,7 @@ async def _create_run(task: str, agent_name: str | None) -> None:
         console.print("[yellow]Executing...[/]")
 
         # Execute
-        llm = LLMService(api_base=settings.litellm_api_base, api_key=settings.litellm_api_key)
+        llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
         await executor.execute_run(run_id, agents_map)
 

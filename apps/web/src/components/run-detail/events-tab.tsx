@@ -1,0 +1,84 @@
+import { Activity } from "lucide-react";
+import { useRunEvents } from "@/hooks/use-run-events";
+import { RelativeTime } from "@/components/shared/relative-time";
+import { TruncatedId } from "@/components/shared/truncated-id";
+import { JsonViewer } from "@/components/shared/json-viewer";
+import { EmptyState } from "@/components/shared/empty-state";
+
+interface EventsTabProps {
+  runId: string;
+}
+
+const EVENT_COLORS: Record<string, string> = {
+  run_started: "bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300",
+  run_completed: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300",
+  run_failed: "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300",
+  run_cancelled: "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400",
+  step_started: "bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300",
+  step_completed: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300",
+  step_failed: "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300",
+  approval_requested: "bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300",
+  approval_granted: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300",
+  approval_denied: "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300",
+};
+
+export function EventsTab({ runId }: EventsTabProps) {
+  const eventsQuery = useRunEvents(runId);
+  const events = eventsQuery.data ?? [];
+
+  if (eventsQuery.isLoading) {
+    return <p className="text-sm text-muted-foreground py-8 text-center animate-pulse">Loading events...</p>;
+  }
+
+  if (events.length === 0) {
+    return (
+      <EmptyState
+        icon={Activity}
+        title="No events yet"
+        description="Events will appear here as the run progresses."
+      />
+    );
+  }
+
+  return (
+    <div className="rounded-xl border border-border bg-card overflow-hidden">
+      <table className="w-full">
+        <thead>
+          <tr className="border-b border-border bg-muted/50">
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Time</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Type</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Step</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {events.map((event) => {
+            const colorClass = EVENT_COLORS[event.event_type] ?? "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400";
+            return (
+              <tr key={event.id} className="border-b border-border last:border-0">
+                <td className="px-4 py-3 whitespace-nowrap">
+                  <RelativeTime date={event.timestamp} />
+                </td>
+                <td className="px-4 py-3">
+                  <span className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${colorClass}`}>
+                    {event.event_type}
+                  </span>
+                </td>
+                <td className="px-4 py-3">
+                  {event.step_id ? <TruncatedId id={event.step_id} /> : <span className="text-muted-foreground text-sm">—</span>}
+                </td>
+                <td className="px-4 py-3">
+                  {Object.keys(event.payload).length > 0 ? (
+                    <JsonViewer data={event.payload} />
+                  ) : (
+                    <span className="text-muted-foreground text-sm">—</span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

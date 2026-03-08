@@ -21,8 +21,10 @@ class Settings(BaseSettings):
     # Redis
     redis_url: str = "redis://localhost:6379/0"
 
-    # LiteLLM
-    litellm_api_base: str = "http://localhost:4000"
+    # LiteLLM — direct SDK mode (no proxy needed).
+    # Set OPENAI_API_KEY / ANTHROPIC_API_KEY in .env.
+    # Optionally set LITELLM_API_BASE to route through a LiteLLM proxy.
+    litellm_api_base: str = ""
     litellm_api_key: str = ""
 
     @field_validator("orchestrator_root_dir", mode="before")

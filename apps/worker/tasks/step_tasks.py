@@ -26,7 +26,7 @@ async def _execute_step(run_id: str, step_id: str) -> dict:
 
     factory = get_session_factory(settings.database_url)
     async with factory() as session:
-        llm = LLMService(api_base=settings.litellm_api_base, api_key=settings.litellm_api_key)
+        llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
         await executor.execute_run(run_id, agents_map)
 

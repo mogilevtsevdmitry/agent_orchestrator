@@ -3,6 +3,13 @@
 import asyncio
 import os
 from logging.config import fileConfig
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load .env file from project root
+_env_path = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(_env_path)
 
 from alembic import context
 from sqlalchemy import pool
