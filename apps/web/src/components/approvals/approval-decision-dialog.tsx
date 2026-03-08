@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { toast } from "sonner";
 import { useApprovalDecision } from "@/hooks/use-approvals";
 import type { ApprovalResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface ApprovalDecisionDialogProps {
@@ -19,12 +20,13 @@ export function ApprovalDecisionDialog({
   open,
   onOpenChange,
 }: ApprovalDecisionDialogProps) {
+  const { t } = useTranslation();
   const [reviewer, setReviewer] = useState("");
   const [comment, setComment] = useState("");
   const decisionMutation = useApprovalDecision();
 
   const isApprove = action === "approve";
-  const title = isApprove ? "Approve Step" : "Reject Step";
+  const title = isApprove ? t("approvalDialog.approveTitle") : t("approvalDialog.rejectTitle");
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -36,13 +38,13 @@ export function ApprovalDecisionDialog({
       },
       {
         onSuccess: () => {
-          toast.success(`Step ${isApprove ? "approved" : "rejected"} successfully`);
+          toast.success(isApprove ? t("approvalDialog.approvedSuccess") : t("approvalDialog.rejectedSuccess"));
           onOpenChange(false);
           setReviewer("");
           setComment("");
         },
         onError: () => {
-          toast.error(`Failed to ${action} step`);
+          toast.error(isApprove ? t("approvalDialog.approveFailed") : t("approvalDialog.rejectFailed"));
         },
       }
     );
@@ -65,14 +67,14 @@ export function ApprovalDecisionDialog({
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label htmlFor="reviewer" className="block text-sm font-medium mb-1.5">
-                Reviewer Name <span className="text-destructive">*</span>
+                {t("approvalDialog.reviewerLabel")} <span className="text-destructive">*</span>
               </label>
               <input
                 id="reviewer"
                 type="text"
                 value={reviewer}
                 onChange={(e) => setReviewer(e.target.value)}
-                placeholder="Enter your name"
+                placeholder={t("approvalDialog.reviewerPlaceholder")}
                 required
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
               />
@@ -80,13 +82,13 @@ export function ApprovalDecisionDialog({
 
             <div>
               <label htmlFor="comment" className="block text-sm font-medium mb-1.5">
-                Comment
+                {t("approvalDialog.commentLabel")}
               </label>
               <textarea
                 id="comment"
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
-                placeholder={isApprove ? "Optional approval note..." : "Reason for rejection..."}
+                placeholder={isApprove ? t("approvalDialog.approveCommentPlaceholder") : t("approvalDialog.rejectCommentPlaceholder")}
                 rows={3}
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent resize-none"
               />
@@ -98,7 +100,7 @@ export function ApprovalDecisionDialog({
                   type="button"
                   className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted transition-colors"
                 >
-                  Cancel
+                  {t("approvalDialog.cancel")}
                 </button>
               </Dialog.Close>
               <button
@@ -112,10 +114,10 @@ export function ApprovalDecisionDialog({
                 )}
               >
                 {decisionMutation.isPending
-                  ? "Submitting..."
+                  ? t("approvalDialog.submitting")
                   : isApprove
-                  ? "Approve"
-                  : "Reject"}
+                  ? t("approvals.approve")
+                  : t("approvals.reject")}
               </button>
             </div>
           </form>

@@ -1,4 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface ConfirmDialogProps {
@@ -18,6 +19,8 @@ export function ConfirmDialog({
   onConfirm,
   variant = "default",
 }: ConfirmDialogProps) {
+  const { t } = useTranslation();
+
   function handleConfirm() {
     onConfirm();
     onOpenChange(false);
@@ -35,7 +38,7 @@ export function ConfirmDialog({
           <div className="mt-6 flex justify-end gap-3">
             <Dialog.Close asChild>
               <button className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted transition-colors">
-                Cancel
+                {t("shared.cancel")}
               </button>
             </Dialog.Close>
             <button
@@ -47,7 +50,7 @@ export function ConfirmDialog({
                   : "bg-primary text-primary-foreground hover:bg-primary/90"
               )}
             >
-              Confirm
+              {t("shared.confirm")}
             </button>
           </div>
         </Dialog.Content>

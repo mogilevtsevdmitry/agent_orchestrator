@@ -1,5 +1,6 @@
 import { CheckCircle2, Circle, Loader2, PauseCircle, XCircle } from "lucide-react";
 import type { StepResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { RelativeTime } from "@/components/shared/relative-time";
 import { cn } from "@/lib/utils";
 
@@ -39,6 +40,8 @@ function lineColor(status: string): string {
 }
 
 export function StepTimelineItem({ step, isLast }: StepTimelineItemProps) {
+  const { t } = useTranslation();
+
   return (
     <div className="flex gap-4">
       {/* Left column: icon + line */}
@@ -55,7 +58,7 @@ export function StepTimelineItem({ step, isLast }: StepTimelineItemProps) {
       <div className="flex-1 pb-6">
         <div className="flex items-center gap-2 mb-1">
           <span className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-            Step {step.order + 1}
+            {t("runDetail.stepPrefix", { n: step.order + 1 })}
           </span>
           <span className="text-muted-foreground">·</span>
           <span className="text-sm font-semibold">{step.agent_name}</span>
@@ -64,12 +67,12 @@ export function StepTimelineItem({ step, isLast }: StepTimelineItemProps) {
         <div className="flex items-center gap-4 text-xs text-muted-foreground flex-wrap">
           {step.started_at && (
             <span>
-              Started <RelativeTime date={step.started_at} />
+              {t("runDetail.started")} <RelativeTime date={step.started_at} />
             </span>
           )}
           {step.completed_at && (
             <span>
-              Completed <RelativeTime date={step.completed_at} />
+              {t("runDetail.completed")} <RelativeTime date={step.completed_at} />
             </span>
           )}
         </div>

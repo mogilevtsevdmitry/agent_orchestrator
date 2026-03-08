@@ -1,4 +1,5 @@
 import type { AgentResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface AgentCardProps {
@@ -7,6 +8,8 @@ interface AgentCardProps {
 }
 
 export function AgentCard({ agent, onClick }: AgentCardProps) {
+  const { t } = useTranslation();
+
   return (
     <div
       onClick={onClick}
@@ -15,7 +18,6 @@ export function AgentCard({ agent, onClick }: AgentCardProps) {
         "hover:border-primary/50"
       )}
     >
-      {/* Header */}
       <div className="flex items-start justify-between gap-2 mb-3">
         <h3 className="font-semibold text-base leading-tight">{agent.name}</h3>
         <span className="flex-shrink-0 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
@@ -23,12 +25,10 @@ export function AgentCard({ agent, onClick }: AgentCardProps) {
         </span>
       </div>
 
-      {/* Description */}
       <p className="text-sm text-muted-foreground line-clamp-2 mb-4">
         {agent.description}
       </p>
 
-      {/* Capabilities */}
       {agent.capabilities.length > 0 && (
         <div className="flex flex-wrap gap-1.5 mb-4">
           {agent.capabilities.slice(0, 5).map((cap) => (
@@ -41,13 +41,12 @@ export function AgentCard({ agent, onClick }: AgentCardProps) {
           ))}
           {agent.capabilities.length > 5 && (
             <span className="rounded-full bg-muted text-muted-foreground px-2 py-0.5 text-xs">
-              +{agent.capabilities.length - 5} more
+              {t("agents.moreCapabilities", { n: agent.capabilities.length - 5 })}
             </span>
           )}
         </div>
       )}
 
-      {/* Model */}
       <p className="text-xs font-mono text-muted-foreground">{agent.model_name}</p>
     </div>
   );

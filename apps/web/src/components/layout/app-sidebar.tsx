@@ -1,14 +1,15 @@
 import { NavLink } from "react-router-dom";
 import { Bot, LayoutDashboard, Play, Settings, ShieldCheck } from "lucide-react";
 import { useApprovals } from "@/hooks/use-approvals";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const navItems = [
-  { label: "Dashboard", icon: LayoutDashboard, path: "/" },
-  { label: "Agents", icon: Bot, path: "/agents" },
-  { label: "Runs", icon: Play, path: "/runs" },
-  { label: "Approvals", icon: ShieldCheck, path: "/approvals" },
-  { label: "Settings", icon: Settings, path: "/settings" },
+  { labelKey: "nav.dashboard", icon: LayoutDashboard, path: "/" },
+  { labelKey: "nav.agents", icon: Bot, path: "/agents" },
+  { labelKey: "nav.runs", icon: Play, path: "/runs" },
+  { labelKey: "nav.approvals", icon: ShieldCheck, path: "/approvals" },
+  { labelKey: "nav.settings", icon: Settings, path: "/settings" },
 ];
 
 function PendingBadge({ count }: { count: number }) {
@@ -21,6 +22,7 @@ function PendingBadge({ count }: { count: number }) {
 }
 
 export function AppSidebar() {
+  const { t } = useTranslation();
   const approvalsQuery = useApprovals("pending");
   const pendingCount = approvalsQuery.data?.length ?? 0;
 
@@ -31,7 +33,7 @@ export function AppSidebar() {
         <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary">
           <Bot className="h-4 w-4 text-primary-foreground" />
         </div>
-        <span className="text-lg font-semibold tracking-tight">Agent Orchestrator</span>
+        <span className="text-lg font-semibold tracking-tight">{t("nav.appTitle")}</span>
       </div>
 
       {/* Navigation */}
@@ -55,7 +57,7 @@ export function AppSidebar() {
               }
             >
               <Icon className="h-4 w-4 flex-shrink-0" />
-              <span>{item.label}</span>
+              <span>{t(item.labelKey)}</span>
               {isPending && <PendingBadge count={pendingCount} />}
             </NavLink>
           );

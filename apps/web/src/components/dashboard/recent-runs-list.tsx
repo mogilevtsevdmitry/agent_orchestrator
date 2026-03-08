@@ -1,6 +1,7 @@
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowRight } from "lucide-react";
 import type { RunResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { RelativeTime } from "@/components/shared/relative-time";
 
@@ -13,22 +14,23 @@ function truncate(str: string, max: number) {
 }
 
 export function RecentRunsList({ runs }: RecentRunsListProps) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
 
   return (
     <div className="rounded-xl border border-border bg-card">
       <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-        <h2 className="font-semibold">Recent Runs</h2>
+        <h2 className="font-semibold">{t("dashboard.recentRuns")}</h2>
         <Link
           to="/runs"
           className="text-sm text-muted-foreground hover:text-foreground transition-colors flex items-center gap-1"
         >
-          View all
+          {t("dashboard.viewAll")}
           <ArrowRight className="h-3.5 w-3.5" />
         </Link>
       </div>
       {runs.length === 0 ? (
-        <p className="text-sm text-muted-foreground text-center py-12">No runs yet.</p>
+        <p className="text-sm text-muted-foreground text-center py-12">{t("dashboard.noRunsYet")}</p>
       ) : (
         <div className="divide-y divide-border">
           {runs.map((run) => (

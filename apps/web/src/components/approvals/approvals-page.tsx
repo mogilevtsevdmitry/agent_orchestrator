@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { useApprovals } from "@/hooks/use-approvals";
+import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { ApprovalCard } from "./approval-card";
@@ -9,6 +10,7 @@ import { cn } from "@/lib/utils";
 type Tab = "pending" | "all";
 
 export function ApprovalsPage() {
+  const { t } = useTranslation();
   const [tab, setTab] = useState<Tab>("pending");
   const allApprovalsQuery = useApprovals();
   const pendingApprovalsQuery = useApprovals("pending");
@@ -23,8 +25,8 @@ export function ApprovalsPage() {
   return (
     <div>
       <PageHeader
-        title="Approvals"
-        description="Review and action pending approval requests"
+        title={t("approvals.title")}
+        description={t("approvals.description")}
       />
 
       {/* Tabs */}
@@ -38,7 +40,7 @@ export function ApprovalsPage() {
               : "text-muted-foreground border-transparent hover:text-foreground"
           )}
         >
-          Pending
+          {t("approvals.pending")}
           {pendingCount > 0 && (
             <span className="ml-1.5 rounded-full bg-destructive text-destructive-foreground px-1.5 py-0.5 text-xs">
               {pendingCount}
@@ -54,7 +56,7 @@ export function ApprovalsPage() {
               : "text-muted-foreground border-transparent hover:text-foreground"
           )}
         >
-          All
+          {t("approvals.all")}
         </button>
       </div>
 
@@ -71,11 +73,11 @@ export function ApprovalsPage() {
       ) : approvals.length === 0 ? (
         <EmptyState
           icon={ShieldCheck}
-          title={tab === "pending" ? "No pending approvals" : "No approvals found"}
+          title={tab === "pending" ? t("approvals.noPendingTitle") : t("approvals.noApprovalsTitle")}
           description={
             tab === "pending"
-              ? "All approval requests have been handled."
-              : "Approval requests will appear here when agents need human confirmation."
+              ? t("approvals.noPendingDescription")
+              : t("approvals.noApprovalsDescription")
           }
         />
       ) : (

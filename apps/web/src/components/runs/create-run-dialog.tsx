@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useAgents } from "@/hooks/use-agents";
 import { useCreateRun } from "@/hooks/use-runs";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface CreateRunDialogProps {
@@ -13,6 +14,7 @@ interface CreateRunDialogProps {
 }
 
 export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const agentsQuery = useAgents();
   const createRunMutation = useCreateRun();
@@ -31,14 +33,13 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
       },
       {
         onSuccess: (run) => {
-          toast.success("Run created successfully");
           onOpenChange(false);
           setTask("");
           setSelectedAgent("");
           navigate(`/runs/${run.id}`);
         },
         onError: () => {
-          toast.error("Failed to create run");
+          toast.error(t("runs.failedToLoad"));
         },
       }
     );
@@ -50,7 +51,7 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
         <Dialog.Overlay className="fixed inset-0 bg-black/50 z-50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 w-full max-w-lg rounded-xl border bg-card p-6 shadow-lg data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95">
           <div className="flex items-center justify-between mb-5">
-            <Dialog.Title className="text-lg font-semibold">Create New Run</Dialog.Title>
+            <Dialog.Title className="text-lg font-semibold">{t("createRun.title")}</Dialog.Title>
             <Dialog.Close asChild>
               <button className="rounded-lg p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
                 <X className="h-4 w-4" />
@@ -59,26 +60,24 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {/* Task */}
             <div>
               <label htmlFor="task" className="block text-sm font-medium mb-1.5">
-                Task <span className="text-destructive">*</span>
+                {t("createRun.taskLabel")} <span className="text-destructive">*</span>
               </label>
               <textarea
                 id="task"
                 value={task}
                 onChange={(e) => setTask(e.target.value)}
-                placeholder="Describe the task you want the agent to perform..."
+                placeholder={t("createRun.taskPlaceholder")}
                 required
                 rows={4}
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent resize-none"
               />
             </div>
 
-            {/* Agent selection */}
             <div>
               <label htmlFor="agent" className="block text-sm font-medium mb-1.5">
-                Agent
+                {t("createRun.agentLabel")}
               </label>
               <select
                 id="agent"
@@ -86,26 +85,23 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
                 onChange={(e) => setSelectedAgent(e.target.value)}
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
               >
-                <option value="">Auto-select</option>
+                <option value="">{t("createRun.autoSelect")}</option>
                 {agentsQuery.data?.map((agent) => (
                   <option key={agent.name} value={agent.name}>
                     {agent.name} (v{agent.version})
                   </option>
                 ))}
               </select>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Leave empty to let the system choose the best agent for the task.
-              </p>
+              <p className="mt-1 text-xs text-muted-foreground">{t("createRun.agentHelp")}</p>
             </div>
 
-            {/* Actions */}
             <div className="flex justify-end gap-3 pt-2">
               <Dialog.Close asChild>
                 <button
                   type="button"
                   className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted transition-colors"
                 >
-                  Cancel
+                  {t("createRun.cancel")}
                 </button>
               </Dialog.Close>
               <button
@@ -116,7 +112,7 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
                   "hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
                 )}
               >
-                {createRunMutation.isPending ? "Creating..." : "Create Run"}
+                {createRunMutation.isPending ? t("createRun.creating") : t("createRun.createRun")}
               </button>
             </div>
           </form>

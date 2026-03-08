@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { formatDistanceToNow } from "date-fns";
 import type { ApprovalResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { TruncatedId } from "@/components/shared/truncated-id";
 import { RelativeTime } from "@/components/shared/relative-time";
@@ -12,18 +13,20 @@ interface ApprovalCardProps {
 }
 
 function ExpiresIn({ expiresAt }: { expiresAt: string | null }) {
+  const { t } = useTranslation();
   if (!expiresAt) return null;
   const date = new Date(expiresAt);
   const isPast = date < new Date();
+  const timeStr = formatDistanceToNow(date, { addSuffix: true });
   return (
     <span className={isPast ? "text-red-600 dark:text-red-400" : "text-muted-foreground"}>
-      {isPast ? "Expired " : "Expires "}
-      {formatDistanceToNow(date, { addSuffix: true })}
+      {isPast ? t("approvals.expired", { time: timeStr }) : t("approvals.expires", { time: timeStr })}
     </span>
   );
 }
 
 export function ApprovalCard({ approval }: ApprovalCardProps) {
+  const { t } = useTranslation();
   const [approveOpen, setApproveOpen] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const isPending = approval.status === "pending";
@@ -36,7 +39,7 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
           <div className="flex items-center gap-2 flex-wrap">
             <StatusBadge status={approval.status} />
             <span className="text-xs text-muted-foreground">
-              Run:{" "}
+              {t("approvals.runLabel")}{" "}
               <Link
                 to={`/runs/${approval.run_id}`}
                 className="text-primary hover:underline font-mono"
@@ -47,7 +50,7 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
             </span>
           </div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span>Step:</span>
+            <span>{t("approvals.stepLabel")}</span>
             <TruncatedId id={approval.step_id} />
           </div>
         </div>
@@ -61,19 +64,19 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
         <div className="mt-3 rounded-lg bg-muted p-3 space-y-1">
           {approval.reviewer && (
             <p className="text-sm">
-              <span className="font-medium">Reviewer:</span>{" "}
+              <span className="font-medium">{t("approvals.reviewer")}</span>{" "}
               <span className="text-muted-foreground">{approval.reviewer}</span>
             </p>
           )}
           {approval.comment && (
             <p className="text-sm">
-              <span className="font-medium">Comment:</span>{" "}
+              <span className="font-medium">{t("approvals.comment")}</span>{" "}
               <span className="text-muted-foreground">{approval.comment}</span>
             </p>
           )}
           {approval.decided_at && (
             <p className="text-sm text-muted-foreground">
-              Decided <RelativeTime date={approval.decided_at} />
+              {t("approvals.decided")} <RelativeTime date={approval.decided_at} />
             </p>
           )}
         </div>
@@ -86,13 +89,13 @@ export function ApprovalCard({ approval }: ApprovalCardProps) {
             onClick={() => setApproveOpen(true)}
             className="flex-1 rounded-lg bg-emerald-600 text-white px-3 py-2 text-sm font-medium hover:bg-emerald-700 transition-colors"
           >
-            Approve
+            {t("approvals.approve")}
           </button>
           <button
             onClick={() => setRejectOpen(true)}
             className="flex-1 rounded-lg bg-destructive text-destructive-foreground px-3 py-2 text-sm font-medium hover:bg-destructive/90 transition-colors"
           >
-            Reject
+            {t("approvals.reject")}
           </button>
         </div>
       )}

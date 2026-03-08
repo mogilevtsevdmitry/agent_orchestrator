@@ -3,13 +3,22 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import { useRunDetail } from "@/hooks/use-run-detail";
 import { useRunAction } from "@/hooks/use-runs";
+import { useTranslation } from "@/lib/i18n";
 import { RunHeader } from "./run-header";
 import { StepTimeline } from "./step-timeline";
 import { EventsTab } from "./events-tab";
 import { UsageTab } from "./usage-tab";
 import { cn } from "@/lib/utils";
 
+const TAB_KEYS = ["steps", "events", "usage"] as const;
+const TAB_I18N: Record<string, string> = {
+  steps: "runDetail.steps",
+  events: "runDetail.events",
+  usage: "runDetail.usage",
+};
+
 export function RunDetailPage() {
+  const { t } = useTranslation();
   const { id } = useParams<{ id: string }>();
   const runDetailQuery = useRunDetail(id);
   const runActionMutation = useRunAction();
@@ -20,10 +29,10 @@ export function RunDetailPage() {
       { id, action: action as "pause" | "resume" | "cancel" },
       {
         onSuccess: () => {
-          toast.success(`Run ${action}d successfully`);
+          toast.success(t("runDetail.actionSuccess", { action }));
         },
         onError: () => {
-          toast.error(`Failed to ${action} run`);
+          toast.error(t("runDetail.actionFailed", { action }));
         },
       }
     );
@@ -43,7 +52,7 @@ export function RunDetailPage() {
     return (
       <div className="rounded-xl border border-border bg-card p-8 text-center">
         <p className="text-sm text-muted-foreground">
-          {id ? `Run "${id}" not found or failed to load.` : "Invalid run ID."}
+          {id ? t("runDetail.notFound") : t("runDetail.invalidId")}
         </p>
       </div>
     );
@@ -57,7 +66,7 @@ export function RunDetailPage() {
 
       <Tabs.Root defaultValue="steps">
         <Tabs.List className="flex border-b border-border mb-6 -mt-2">
-          {(["steps", "events", "usage"] as const).map((tab) => (
+          {TAB_KEYS.map((tab) => (
             <Tabs.Trigger
               key={tab}
               value={tab}
@@ -68,7 +77,7 @@ export function RunDetailPage() {
                 "data-[state=active]:text-foreground data-[state=active]:border-primary"
               )}
             >
-              {tab}
+              {t(TAB_I18N[tab])}
               {tab === "steps" && steps.length > 0 && (
                 <span className="ml-1.5 rounded-full bg-muted px-1.5 py-0.5 text-xs">
                   {steps.length}
@@ -81,11 +90,9 @@ export function RunDetailPage() {
         <Tabs.Content value="steps">
           <StepTimeline steps={steps} />
         </Tabs.Content>
-
         <Tabs.Content value="events">
           <EventsTab runId={run.id} />
         </Tabs.Content>
-
         <Tabs.Content value="usage">
           <UsageTab runId={run.id} />
         </Tabs.Content>

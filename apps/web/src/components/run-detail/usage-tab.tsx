@@ -1,5 +1,6 @@
 import { DollarSign } from "lucide-react";
 import { useRunUsage } from "@/hooks/use-run-usage";
+import { useTranslation } from "@/lib/i18n";
 import { formatCost, formatNumber } from "@/lib/utils";
 import { TruncatedId } from "@/components/shared/truncated-id";
 import { EmptyState } from "@/components/shared/empty-state";
@@ -23,19 +24,20 @@ function SummaryCard({ label, value }: SummaryCardProps) {
 }
 
 export function UsageTab({ runId }: UsageTabProps) {
+  const { t } = useTranslation();
   const usageQuery = useRunUsage(runId);
   const usage = usageQuery.data;
 
   if (usageQuery.isLoading) {
-    return <p className="text-sm text-muted-foreground py-8 text-center animate-pulse">Loading usage...</p>;
+    return <p className="text-sm text-muted-foreground py-8 text-center animate-pulse">{t("usageTab.loadingUsage")}</p>;
   }
 
   if (!usage) {
     return (
       <EmptyState
         icon={DollarSign}
-        title="No usage data"
-        description="Usage information will appear here once the run has completed."
+        title={t("usageTab.noUsageTitle")}
+        description={t("usageTab.noUsageDescription")}
       />
     );
   }
@@ -45,15 +47,15 @@ export function UsageTab({ runId }: UsageTabProps) {
       {/* Summary cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <SummaryCard
-          label="Total Tokens In"
+          label={t("usageTab.totalTokensIn")}
           value={formatNumber(usage.total_tokens_in)}
         />
         <SummaryCard
-          label="Total Tokens Out"
+          label={t("usageTab.totalTokensOut")}
           value={formatNumber(usage.total_tokens_out)}
         />
         <SummaryCard
-          label="Total Cost"
+          label={t("usageTab.totalCost")}
           value={formatCost(usage.total_cost)}
         />
       </div>
@@ -64,11 +66,11 @@ export function UsageTab({ runId }: UsageTabProps) {
           <table className="w-full">
             <thead>
               <tr className="border-b border-border bg-muted/50">
-                <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Step ID</th>
-                <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Model</th>
-                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">Tokens In</th>
-                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">Tokens Out</th>
-                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">Cost</th>
+                <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("usageTab.stepId")}</th>
+                <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("usageTab.model")}</th>
+                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">{t("usageTab.tokensIn")}</th>
+                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">{t("usageTab.tokensOut")}</th>
+                <th className="text-right text-sm font-medium text-muted-foreground px-4 py-3">{t("usageTab.cost")}</th>
               </tr>
             </thead>
             <tbody>
@@ -87,7 +89,7 @@ export function UsageTab({ runId }: UsageTabProps) {
               ))}
               {/* Total row */}
               <tr className="border-t-2 border-border bg-muted/30 font-semibold">
-                <td className="px-4 py-3 text-sm" colSpan={2}>Total</td>
+                <td className="px-4 py-3 text-sm" colSpan={2}>{t("usageTab.total")}</td>
                 <td className="px-4 py-3 text-right text-sm">{formatNumber(usage.total_tokens_in)}</td>
                 <td className="px-4 py-3 text-right text-sm">{formatNumber(usage.total_tokens_out)}</td>
                 <td className="px-4 py-3 text-right text-sm">{formatCost(usage.total_cost)}</td>

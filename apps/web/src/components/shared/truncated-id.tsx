@@ -1,5 +1,6 @@
 import { Copy } from "lucide-react";
 import { toast } from "sonner";
+import { useTranslation } from "@/lib/i18n";
 import { truncateId } from "@/lib/utils";
 
 interface TruncatedIdProps {
@@ -7,10 +8,12 @@ interface TruncatedIdProps {
 }
 
 export function TruncatedId({ id }: TruncatedIdProps) {
+  const { t } = useTranslation();
+
   function handleCopy(e: React.MouseEvent) {
     e.stopPropagation();
     navigator.clipboard.writeText(id).then(() => {
-      toast("ID copied");
+      toast(t("shared.idCopied"));
     });
   }
 

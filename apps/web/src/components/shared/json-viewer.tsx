@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { useTranslation } from "@/lib/i18n";
 
 interface JsonViewerProps {
   data: Record<string, unknown>;
@@ -7,6 +8,7 @@ interface JsonViewerProps {
 
 export function JsonViewer({ data }: JsonViewerProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const { t } = useTranslation();
 
   return (
     <div>
@@ -15,7 +17,7 @@ export function JsonViewer({ data }: JsonViewerProps) {
         className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
       >
         {isOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-        {isOpen ? "Hide" : "Show"} details
+        {isOpen ? t("shared.hideDetails") : t("shared.showDetails")}
       </button>
       {isOpen && (
         <div className="mt-2 bg-muted rounded-lg p-3 overflow-auto max-h-64">

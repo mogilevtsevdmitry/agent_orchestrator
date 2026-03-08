@@ -3,6 +3,7 @@ import { Bot, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { useAgents, useScanAgents } from "@/hooks/use-agents";
 import type { AgentResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { AgentCard } from "./agent-card";
@@ -10,6 +11,7 @@ import { AgentDetailDialog } from "./agent-detail-dialog";
 import { cn } from "@/lib/utils";
 
 export function AgentsPage() {
+  const { t } = useTranslation();
   const [selectedAgent, setSelectedAgent] = useState<AgentResponse | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const agentsQuery = useAgents();
@@ -18,10 +20,10 @@ export function AgentsPage() {
   function handleScan() {
     scanMutation.mutate(undefined, {
       onSuccess: (agents) => {
-        toast.success(`Scanned ${agents.length} agent${agents.length !== 1 ? "s" : ""}`);
+        toast.success(t("agents.scannedAgents", { n: agents.length }));
       },
       onError: () => {
-        toast.error("Failed to scan agents");
+        toast.error(t("agents.failedToScan"));
       },
     });
   }
@@ -34,8 +36,8 @@ export function AgentsPage() {
   return (
     <div>
       <PageHeader
-        title="Agents"
-        description="Registered agents available for task execution"
+        title={t("agents.title")}
+        description={t("agents.description")}
       >
         <button
           onClick={handleScan}
@@ -46,7 +48,7 @@ export function AgentsPage() {
           )}
         >
           <RefreshCw className={cn("h-4 w-4", scanMutation.isPending && "animate-spin")} />
-          Scan Directory
+          {t("agents.scanDirectory")}
         </button>
       </PageHeader>
 
@@ -66,13 +68,13 @@ export function AgentsPage() {
         </div>
       ) : agentsQuery.isError ? (
         <div className="rounded-xl border border-border bg-card p-8 text-center">
-          <p className="text-sm text-muted-foreground">Failed to load agents. Make sure the API server is running.</p>
+          <p className="text-sm text-muted-foreground">{t("agents.failedToLoad")}</p>
         </div>
       ) : (agentsQuery.data?.length ?? 0) === 0 ? (
         <EmptyState
           icon={Bot}
-          title="No agents found"
-          description="Click 'Scan Directory' to discover agents from the filesystem."
+          title={t("agents.noAgentsTitle")}
+          description={t("agents.noAgentsDescription")}
         />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

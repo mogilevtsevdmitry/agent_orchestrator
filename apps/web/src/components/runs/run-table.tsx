@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import type { RunResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { RelativeTime } from "@/components/shared/relative-time";
 import { TruncatedId } from "@/components/shared/truncated-id";
@@ -13,6 +14,7 @@ function truncate(str: string, max: number) {
 }
 
 export function RunTable({ runs }: RunTableProps) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
 
   return (
@@ -20,10 +22,10 @@ export function RunTable({ runs }: RunTableProps) {
       <table className="w-full">
         <thead>
           <tr className="border-b border-border bg-muted/50">
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">ID</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Task</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Status</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Created</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("runs.idColumn")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("runs.taskColumn")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("runs.statusColumn")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("runs.createdColumn")}</th>
           </tr>
         </thead>
         <tbody>

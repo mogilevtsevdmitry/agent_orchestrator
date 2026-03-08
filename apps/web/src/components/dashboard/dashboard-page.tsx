@@ -1,11 +1,13 @@
 import { useRuns } from "@/hooks/use-runs";
 import { useApprovals } from "@/hooks/use-approvals";
 import { useHealth } from "@/hooks/use-health";
+import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { SummaryCards } from "./summary-cards";
 import { RecentRunsList } from "./recent-runs-list";
 
 export function DashboardPage() {
+  const { t } = useTranslation();
   const runsQuery = useRuns({ limit: 10 });
   const approvalsQuery = useApprovals("pending");
   const healthQuery = useHealth();
@@ -18,8 +20,8 @@ export function DashboardPage() {
   return (
     <div>
       <PageHeader
-        title="Dashboard"
-        description="Overview of your agent orchestration system"
+        title={t("dashboard.title")}
+        description={t("dashboard.description")}
       />
       <SummaryCards
         runs={runs}

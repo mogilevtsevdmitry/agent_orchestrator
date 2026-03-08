@@ -1,4 +1,5 @@
 import type { StepResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { StepTimelineItem } from "./step-timeline-item";
 
 interface StepTimelineProps {
@@ -6,10 +7,12 @@ interface StepTimelineProps {
 }
 
 export function StepTimeline({ steps }: StepTimelineProps) {
+  const { t } = useTranslation();
+
   if (steps.length === 0) {
     return (
       <p className="text-sm text-muted-foreground py-8 text-center">
-        No steps have been generated yet.
+        {t("runDetail.noSteps")}
       </p>
     );
   }

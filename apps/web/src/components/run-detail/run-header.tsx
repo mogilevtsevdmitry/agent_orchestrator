@@ -2,6 +2,7 @@ import { useState } from "react";
 import { PauseCircle, PlayCircle, XCircle } from "lucide-react";
 import type { RunResponse } from "@/lib/api-client";
 import { RUN_ACTIONS } from "@/lib/constants";
+import { useTranslation } from "@/lib/i18n";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { RelativeTime } from "@/components/shared/relative-time";
 import { ConfirmDialog } from "@/components/shared/confirm-dialog";
@@ -13,6 +14,7 @@ interface RunHeaderProps {
 }
 
 export function RunHeader({ run, onAction }: RunHeaderProps) {
+  const { t } = useTranslation();
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const actions = RUN_ACTIONS[run.status] ?? [];
 
@@ -27,11 +29,11 @@ export function RunHeader({ run, onAction }: RunHeaderProps) {
         </h2>
         <div className="flex items-center gap-4 text-sm text-muted-foreground flex-wrap">
           <span>
-            Created <RelativeTime date={run.created_at} />
+            {t("runDetail.created")} <RelativeTime date={run.created_at} />
           </span>
           {run.updated_at !== run.created_at && (
             <span>
-              Updated <RelativeTime date={run.updated_at} />
+              {t("runDetail.updated")} <RelativeTime date={run.updated_at} />
             </span>
           )}
         </div>
@@ -49,7 +51,7 @@ export function RunHeader({ run, onAction }: RunHeaderProps) {
               )}
             >
               <PauseCircle className="h-4 w-4" />
-              Pause
+              {t("runDetail.pause")}
             </button>
           )}
           {actions.includes("resume") && (
@@ -61,7 +63,7 @@ export function RunHeader({ run, onAction }: RunHeaderProps) {
               )}
             >
               <PlayCircle className="h-4 w-4" />
-              Resume
+              {t("runDetail.resume")}
             </button>
           )}
           {actions.includes("cancel") && (
@@ -74,13 +76,13 @@ export function RunHeader({ run, onAction }: RunHeaderProps) {
                 )}
               >
                 <XCircle className="h-4 w-4" />
-                Cancel
+                {t("runDetail.cancel")}
               </button>
               <ConfirmDialog
                 open={cancelDialogOpen}
                 onOpenChange={setCancelDialogOpen}
-                title="Cancel Run"
-                description="Are you sure you want to cancel this run? This action cannot be undone."
+                title={t("runDetail.cancelRunTitle")}
+                description={t("runDetail.cancelRunDescription")}
                 onConfirm={() => onAction("cancel")}
                 variant="destructive"
               />

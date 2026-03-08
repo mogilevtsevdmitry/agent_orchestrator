@@ -1,5 +1,6 @@
 import { Activity, Heart, PlayCircle, ShieldCheck } from "lucide-react";
 import type { RunResponse } from "@/lib/api-client";
+import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface SummaryCardsProps {
@@ -28,6 +29,7 @@ function StatCard({ icon: Icon, title, value, valueClassName }: CardProps) {
 }
 
 export function SummaryCards({ runs, pendingApprovals, health }: SummaryCardsProps) {
+  const { t } = useTranslation();
   const activeCount = runs.filter((r) =>
     ["running", "planning", "ready"].includes(r.status)
   ).length;
@@ -36,25 +38,25 @@ export function SummaryCards({ runs, pendingApprovals, health }: SummaryCardsPro
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
       <StatCard
         icon={Activity}
-        title="Total Runs"
+        title={t("dashboard.totalRuns")}
         value={runs.length}
       />
       <StatCard
         icon={PlayCircle}
-        title="Active Runs"
+        title={t("dashboard.activeRuns")}
         value={activeCount}
         valueClassName={activeCount > 0 ? "text-amber-600 dark:text-amber-400" : undefined}
       />
       <StatCard
         icon={ShieldCheck}
-        title="Pending Approvals"
+        title={t("dashboard.pendingApprovals")}
         value={pendingApprovals}
         valueClassName={pendingApprovals > 0 ? "text-red-600 dark:text-red-400" : undefined}
       />
       <StatCard
         icon={Heart}
-        title="System Health"
-        value={health ? "Healthy" : "Unhealthy"}
+        title={t("dashboard.systemHealth")}
+        value={health ? t("header.healthy") : t("header.unhealthy")}
         valueClassName={health ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400"}
       />
     </div>

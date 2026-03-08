@@ -1,4 +1,5 @@
 import { Link, useLocation } from "react-router-dom";
+import { useTranslation } from "@/lib/i18n";
 import { truncateId } from "@/lib/utils";
 
 interface Crumb {
@@ -6,33 +7,34 @@ interface Crumb {
   path?: string;
 }
 
-function buildCrumbs(pathname: string): Crumb[] {
-  if (pathname === "/") return [{ label: "Dashboard" }];
-
-  const parts = pathname.split("/").filter(Boolean);
-  const crumbs: Crumb[] = [{ label: "Dashboard", path: "/" }];
-
-  if (parts[0] === "agents") {
-    crumbs.push({ label: "Agents" });
-  } else if (parts[0] === "runs") {
-    crumbs.push({ label: "Runs", path: "/runs" });
-    if (parts[1]) {
-      crumbs.push({ label: truncateId(parts[1], 8) });
-    } else {
-      crumbs[crumbs.length - 1] = { label: "Runs" };
-    }
-  } else if (parts[0] === "approvals") {
-    crumbs.push({ label: "Approvals" });
-  } else if (parts[0] === "settings") {
-    crumbs.push({ label: "Settings" });
-  }
-
-  return crumbs;
-}
+const routeKeys: Record<string, string> = {
+  agents: "nav.agents",
+  runs: "nav.runs",
+  approvals: "nav.approvals",
+  settings: "nav.settings",
+};
 
 export function BreadcrumbNav() {
   const { pathname } = useLocation();
-  const crumbs = buildCrumbs(pathname);
+  const { t } = useTranslation();
+
+  function buildCrumbs(): Crumb[] {
+    if (pathname === "/") return [{ label: t("nav.dashboard") }];
+
+    const parts = pathname.split("/").filter(Boolean);
+    const crumbs: Crumb[] = [{ label: t("nav.dashboard"), path: "/" }];
+
+    if (parts[0] === "runs" && parts[1]) {
+      crumbs.push({ label: t("nav.runs"), path: "/runs" });
+      crumbs.push({ label: truncateId(parts[1], 8) });
+    } else if (routeKeys[parts[0]]) {
+      crumbs.push({ label: t(routeKeys[parts[0]]) });
+    }
+
+    return crumbs;
+  }
+
+  const crumbs = buildCrumbs();
 
   return (
     <nav className="flex items-center gap-1.5 text-sm">

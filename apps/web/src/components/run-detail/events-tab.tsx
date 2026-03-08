@@ -1,5 +1,6 @@
 import { Activity } from "lucide-react";
 import { useRunEvents } from "@/hooks/use-run-events";
+import { useTranslation } from "@/lib/i18n";
 import { RelativeTime } from "@/components/shared/relative-time";
 import { TruncatedId } from "@/components/shared/truncated-id";
 import { JsonViewer } from "@/components/shared/json-viewer";
@@ -23,19 +24,20 @@ const EVENT_COLORS: Record<string, string> = {
 };
 
 export function EventsTab({ runId }: EventsTabProps) {
+  const { t } = useTranslation();
   const eventsQuery = useRunEvents(runId);
   const events = eventsQuery.data ?? [];
 
   if (eventsQuery.isLoading) {
-    return <p className="text-sm text-muted-foreground py-8 text-center animate-pulse">Loading events...</p>;
+    return <p className="text-sm text-muted-foreground py-8 text-center animate-pulse">{t("eventsTab.loadingEvents")}</p>;
   }
 
   if (events.length === 0) {
     return (
       <EmptyState
         icon={Activity}
-        title="No events yet"
-        description="Events will appear here as the run progresses."
+        title={t("eventsTab.noEventsTitle")}
+        description={t("eventsTab.noEventsDescription")}
       />
     );
   }
@@ -45,10 +47,10 @@ export function EventsTab({ runId }: EventsTabProps) {
       <table className="w-full">
         <thead>
           <tr className="border-b border-border bg-muted/50">
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Time</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Type</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Step</th>
-            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">Details</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("eventsTab.time")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("eventsTab.type")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("eventsTab.step")}</th>
+            <th className="text-left text-sm font-medium text-muted-foreground px-4 py-3">{t("eventsTab.details")}</th>
           </tr>
         </thead>
         <tbody>
