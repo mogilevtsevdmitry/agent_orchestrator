@@ -3,6 +3,7 @@ import { Plus } from "lucide-react";
 import type { ProviderResponse } from "@/lib/api-client";
 import {
   useProviders,
+  useDeleteProvider,
   useEnableProvider,
   useDisableProvider,
   useSetDefaultProvider,
@@ -10,12 +11,14 @@ import {
 } from "@/hooks/use-providers";
 import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
+import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { ProviderCard } from "./provider-card";
 import { ProviderFormDialog } from "./provider-form-dialog";
 
 export function ProvidersPage() {
   const { t } = useTranslation();
   const providersQuery = useProviders();
+  const deleteMutation = useDeleteProvider();
   const enableMutation = useEnableProvider();
   const disableMutation = useDisableProvider();
   const setDefaultMutation = useSetDefaultProvider();
@@ -24,6 +27,7 @@ export function ProvidersPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingProvider, setEditingProvider] = useState<ProviderResponse | null>(null);
   const [testResult, setTestResult] = useState<{ id: string; ok: boolean; error?: string; latency_ms: number } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ProviderResponse | null>(null);
 
   const providers = providersQuery.data ?? [];
 
@@ -53,6 +57,12 @@ export function ProvidersPage() {
     setTestResult(null);
     const result = await testMutation.mutateAsync(p.id);
     setTestResult({ id: p.id, ...result });
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    await deleteMutation.mutateAsync(deleteTarget.id);
+    setDeleteTarget(null);
   };
 
   return (
@@ -113,6 +123,7 @@ export function ProvidersPage() {
               onToggle={handleToggle}
               onSetDefault={handleSetDefault}
               onTest={handleTest}
+              onDelete={setDeleteTarget}
             />
           ))}
         </div>
@@ -122,6 +133,16 @@ export function ProvidersPage() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         provider={editingProvider}
+      />
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title={t("providers.deleteProviderTitle")}
+        description={t("providers.deleteProviderDescription", { name: deleteTarget?.name ?? "" })}
+        onConfirm={handleDelete}
+        variant="destructive"
       />
     </div>
   );

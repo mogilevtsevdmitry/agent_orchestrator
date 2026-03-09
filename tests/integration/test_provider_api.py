@@ -219,6 +219,30 @@ class TestSetDefaultProvider:
         assert resp.status_code == 404
 
 
+# ── DELETE /providers/:id ───────────────────────────
+
+
+class TestDeleteProvider:
+    @pytest.mark.asyncio
+    async def test_delete_provider(self, api_client: AsyncClient) -> None:
+        create_resp = await api_client.post("/api/v1/providers", json={
+            "name": "Delete Me",
+            "type": "openai",
+        })
+        pid = create_resp.json()["id"]
+
+        delete_resp = await api_client.delete(f"/api/v1/providers/{pid}")
+        assert delete_resp.status_code == 204
+
+        get_resp = await api_client.get(f"/api/v1/providers/{pid}")
+        assert get_resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_provider_not_found(self, api_client: AsyncClient) -> None:
+        delete_resp = await api_client.delete("/api/v1/providers/nonexistent")
+        assert delete_resp.status_code == 404
+
+
 # ── Models ──────────────────────────────────────────
 
 

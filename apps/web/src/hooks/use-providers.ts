@@ -69,6 +69,16 @@ export function useDisableProvider() {
   });
 }
 
+export function useDeleteProvider() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteProvider(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+}
+
 export function useSetDefaultProvider() {
   const queryClient = useQueryClient();
   return useMutation({

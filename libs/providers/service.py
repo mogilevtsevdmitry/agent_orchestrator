@@ -7,7 +7,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import ProviderModel, ProviderModelModel
@@ -128,6 +128,19 @@ class ProviderService:
         await self.session.commit()
         await self.session.refresh(provider)
         return provider
+
+    async def delete(self, provider_id: str) -> bool:
+        """Delete provider and related provider models."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return False
+
+        await self.session.execute(
+            delete(ProviderModelModel).where(ProviderModelModel.provider_id == provider_id)
+        )
+        await self.session.delete(provider)
+        await self.session.commit()
+        return True
 
     async def set_default(self, provider_id: str) -> ProviderModel | None:
         """Set provider as default, clearing previous default."""

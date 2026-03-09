@@ -209,6 +209,43 @@ class TestProviderEnableDisable:
         assert await svc.disable("no-id") is None
 
 
+# ── Delete ──────────────────────────────────────────
+
+
+class TestProviderDelete:
+    @pytest.mark.asyncio
+    async def test_delete_existing_provider(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        p = await svc.create(name="To Delete", type="openai")
+
+        deleted = await svc.delete(p.id)
+        assert deleted is True
+        assert await svc.get(p.id) is None
+
+    @pytest.mark.asyncio
+    async def test_delete_nonexistent_provider(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        deleted = await svc.delete("no-id")
+        assert deleted is False
+
+    @pytest.mark.asyncio
+    async def test_delete_removes_related_models(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        p = await svc.create(name="With Models", type="openai")
+        await svc.sync_models(p.id, [
+            {"model_name": "gpt-4o"},
+            {"model_name": "gpt-4o-mini"},
+        ])
+        models_before = await svc.list_models(p.id)
+        assert len(models_before) == 2
+
+        deleted = await svc.delete(p.id)
+        assert deleted is True
+
+        models_after = await svc.list_models(p.id)
+        assert models_after == []
+
+
 # ── Set Default ─────────────────────────────────────
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import get_db
@@ -164,6 +164,18 @@ async def set_default_provider(
     if not provider:
         raise HTTPException(404, "Provider not found")
     return _to_response(provider)
+
+
+@router.delete("/{provider_id}", status_code=204)
+async def delete_provider(
+    provider_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    svc = ProviderService(db)
+    deleted = await svc.delete(provider_id)
+    if not deleted:
+        raise HTTPException(404, "Provider not found")
+    return Response(status_code=204)
 
 
 @router.get("/{provider_id}/models", response_model=list[ProviderModelResponse])

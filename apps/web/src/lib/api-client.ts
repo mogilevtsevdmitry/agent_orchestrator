@@ -687,6 +687,8 @@ export const api = {
     request<ProviderResponse>(`/api/v1/providers/${id}/enable`, { method: "POST" }),
   disableProvider: (id: string) =>
     request<ProviderResponse>(`/api/v1/providers/${id}/disable`, { method: "POST" }),
+  deleteProvider: (id: string) =>
+    request<void>(`/api/v1/providers/${id}`, { method: "DELETE" }),
   setDefaultProvider: (id: string) =>
     request<ProviderResponse>(`/api/v1/providers/${id}/set-default`, { method: "POST" }),
   listProviderModels: (id: string) =>

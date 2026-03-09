@@ -1,4 +1,4 @@
-import { Activity, Edit2, Power, PowerOff, Star, Zap } from "lucide-react";
+import { Activity, Edit2, Power, PowerOff, Star, Trash2, Zap } from "lucide-react";
 import type { ProviderResponse } from "@/lib/api-client";
 import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -9,6 +9,7 @@ interface ProviderCardProps {
   onToggle: (p: ProviderResponse) => void;
   onSetDefault: (p: ProviderResponse) => void;
   onTest: (p: ProviderResponse) => void;
+  onDelete: (p: ProviderResponse) => void;
 }
 
 const PROVIDER_TYPE_LABELS: Record<string, string> = {
@@ -25,7 +26,7 @@ const HEALTH_STYLES: Record<string, string> = {
   unknown: "bg-zinc-400",
 };
 
-export function ProviderCard({ provider, onEdit, onToggle, onSetDefault, onTest }: ProviderCardProps) {
+export function ProviderCard({ provider, onEdit, onToggle, onSetDefault, onTest, onDelete }: ProviderCardProps) {
   const { t } = useTranslation();
 
   return (
@@ -117,6 +118,13 @@ export function ProviderCard({ provider, onEdit, onToggle, onSetDefault, onTest 
               {t("providers.enable")}
             </>
           )}
+        </button>
+        <button
+          onClick={() => onDelete(provider)}
+          className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/10 transition-colors"
+        >
+          <Trash2 className="h-3 w-3" />
+          {t("providers.delete")}
         </button>
       </div>
     </div>
