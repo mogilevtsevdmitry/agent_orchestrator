@@ -55,6 +55,7 @@ class CreateProviderRequest(BaseModel):
     type: str = Field(min_length=1, description="Provider type (openai, anthropic, etc.)")
     base_url: str = Field("", description="Base URL for API calls")
     auth_mode: str = Field("api_key", description="Authentication mode")
+    api_key: str = Field("", description="Provider API key stored in DB")
     api_key_ref: str = Field("", description="Environment variable name for API key")
     enabled: bool = Field(True, description="Whether provider is enabled")
     is_default: bool = Field(False, description="Set as default provider")
@@ -65,6 +66,7 @@ class UpdateProviderRequest(BaseModel):
     type: str | None = Field(None, description="Provider type")
     base_url: str | None = Field(None, description="Base URL for API calls")
     auth_mode: str | None = Field(None, description="Authentication mode")
+    api_key: str | None = Field(None, description="Provider API key stored in DB")
     api_key_ref: str | None = Field(None, description="Environment variable name")
 
 

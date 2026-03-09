@@ -64,6 +64,7 @@ class ProviderSchema(BaseModel):
     base_url: str = ""
     auth_mode: AuthMode = AuthMode.API_KEY
     api_key_ref: str = ""
+    api_key: str = ""
     enabled: bool = True
     is_default: bool = False
     health_status: HealthStatus = HealthStatus.UNKNOWN

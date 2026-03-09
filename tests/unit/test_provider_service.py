@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.enums import HealthStatus
 from libs.providers.service import ProviderService, _slugify
-
 
 # ── Slugify ─────────────────────────────────────────
 
@@ -39,6 +41,7 @@ class TestProviderCreate:
         provider = await svc.create(
             name="OpenAI",
             type="openai",
+            api_key="db-secret",
             api_key_ref="OPENAI_API_KEY",
         )
         assert provider.id
@@ -46,6 +49,7 @@ class TestProviderCreate:
         assert provider.slug == "openai"
         assert provider.type == "openai"
         assert provider.auth_mode == "api_key"
+        assert provider.api_key == "db-secret"
         assert provider.api_key_ref == "OPENAI_API_KEY"
         assert provider.enabled is True
         assert provider.is_default is False
@@ -163,11 +167,13 @@ class TestProviderUpdate:
             p.id,
             name="Multi Updated",
             base_url="https://new.api.com",
+            api_key="updated-secret",
             api_key_ref="NEW_KEY",
         )
         assert updated is not None
         assert updated.name == "Multi Updated"
         assert updated.base_url == "https://new.api.com"
+        assert updated.api_key == "updated-secret"
         assert updated.api_key_ref == "NEW_KEY"
 
 
@@ -302,3 +308,26 @@ class TestProviderTestConnection:
         result = await svc.test_connection(p.id)
         assert result["ok"] is False
         assert "api key" in result["error"].lower() or "not found" in result["error"].lower()
+
+    @pytest.mark.asyncio
+    async def test_connection_uses_db_api_key(self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+        svc = ProviderService(db_session)
+        p = await svc.create(
+            name="DB Key",
+            type="openai",
+            api_key="db-secret",
+            api_key_ref="NONEXISTENT_ENV_VAR_12345",
+        )
+
+        called_kwargs: dict = {}
+
+        async def fake_acompletion(**kwargs):
+            called_kwargs.update(kwargs)
+            return {"id": "fake"}
+
+        fake_litellm = types.SimpleNamespace(acompletion=fake_acompletion)
+        monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+        result = await svc.test_connection(p.id)
+        assert result["ok"] is True
+        assert called_kwargs["api_key"] == "db-secret"

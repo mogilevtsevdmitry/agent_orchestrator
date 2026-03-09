@@ -78,6 +78,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
   const [type, setType] = useState("openai");
   const [baseUrl, setBaseUrl] = useState("");
   const [authMode, setAuthMode] = useState("api_key");
+  const [apiKey, setApiKey] = useState("");
   const [apiKeyRef, setApiKeyRef] = useState("");
 
   useEffect(() => {
@@ -86,6 +87,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
       setType(provider.type);
       setBaseUrl(provider.base_url);
       setAuthMode(provider.auth_mode);
+      setApiKey("");
       setApiKeyRef(provider.api_key_ref);
       setSelectedPreset(null);
     } else {
@@ -93,6 +95,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
       setType("openai");
       setBaseUrl("");
       setAuthMode("api_key");
+      setApiKey("");
       setApiKeyRef("");
       setSelectedPreset(null);
     }
@@ -105,15 +108,27 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
     setType(preset.type);
     setBaseUrl(preset.base_url);
     setAuthMode(preset.auth_mode);
+    setApiKey("");
     setApiKeyRef(preset.api_key_ref);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isEdit && provider) {
+      const data: {
+        name: string;
+        type: string;
+        base_url: string;
+        auth_mode: string;
+        api_key_ref: string;
+        api_key?: string;
+      } = { name, type, base_url: baseUrl, auth_mode: authMode, api_key_ref: apiKeyRef };
+      if (apiKey.trim()) {
+        data.api_key = apiKey;
+      }
       await updateMutation.mutateAsync({
         id: provider.id,
-        data: { name, type, base_url: baseUrl, auth_mode: authMode, api_key_ref: apiKeyRef },
+        data,
       });
     } else {
       await createMutation.mutateAsync({
@@ -121,6 +136,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
         type,
         base_url: baseUrl,
         auth_mode: authMode,
+        api_key: apiKey,
         api_key_ref: apiKeyRef,
       });
     }
@@ -209,17 +225,34 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
               </div>
 
               {authMode === "api_key" && (
-                <div>
-                  <label className="text-sm font-medium mb-1 block">{t("providers.apiKeyRef")}</label>
-                  <input
-                    type="text"
-                    value={apiKeyRef}
-                    onChange={(e) => setApiKeyRef(e.target.value)}
-                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
-                    placeholder="OPENAI_API_KEY"
-                  />
-                  <p className="text-xs text-muted-foreground mt-1">{t("providers.apiKeyRefHint")}</p>
-                </div>
+                <>
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">{t("providers.apiKey")}</label>
+                    <input
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                      placeholder={isEdit ? "••••••••" : "sk-..."}
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {isEdit && provider?.has_api_key
+                        ? t("providers.apiKeySavedHint")
+                        : t("providers.apiKeyHint")}
+                    </p>
+                  </div>
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">{t("providers.apiKeyRef")}</label>
+                    <input
+                      type="text"
+                      value={apiKeyRef}
+                      onChange={(e) => setApiKeyRef(e.target.value)}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                      placeholder="OPENAI_API_KEY"
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">{t("providers.apiKeyRefHint")}</p>
+                  </div>
+                </>
               )}
 
               <div className="flex justify-end gap-2 pt-2">
@@ -308,17 +341,37 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
                 </select>
               </div>
 
-              <div>
-                <label className="text-sm font-medium mb-1 block">{t("providers.apiKeyRef")}</label>
-                <input
-                  type="text"
-                  value={apiKeyRef}
-                  onChange={(e) => setApiKeyRef(e.target.value)}
-                  className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
-                  placeholder="OPENAI_API_KEY"
-                />
-                <p className="text-xs text-muted-foreground mt-1">{t("providers.apiKeyRefHint")}</p>
-              </div>
+              {authMode === "api_key" && (
+                <>
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">{t("providers.apiKey")}</label>
+                    <input
+                      type="password"
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                      placeholder={isEdit ? "••••••••" : "sk-..."}
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {isEdit && provider?.has_api_key
+                        ? t("providers.apiKeySavedHint")
+                        : t("providers.apiKeyHint")}
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="text-sm font-medium mb-1 block">{t("providers.apiKeyRef")}</label>
+                    <input
+                      type="text"
+                      value={apiKeyRef}
+                      onChange={(e) => setApiKeyRef(e.target.value)}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                      placeholder="OPENAI_API_KEY"
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">{t("providers.apiKeyRefHint")}</p>
+                  </div>
+                </>
+              )}
 
               <div className="flex justify-end gap-2 pt-2">
                 <button

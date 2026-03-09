@@ -269,6 +269,7 @@ export interface ProviderResponse {
   base_url: string;
   auth_mode: string;
   api_key_ref: string;
+  has_api_key: boolean;
   enabled: boolean;
   is_default: boolean;
   health_status: string;
@@ -295,6 +296,7 @@ export interface CreateProviderRequest {
   type: string;
   base_url?: string;
   auth_mode?: string;
+  api_key?: string;
   api_key_ref?: string;
   enabled?: boolean;
   is_default?: boolean;
@@ -305,6 +307,7 @@ export interface UpdateProviderRequest {
   type?: string;
   base_url?: string;
   auth_mode?: string;
+  api_key?: string;
   api_key_ref?: string;
 }
 

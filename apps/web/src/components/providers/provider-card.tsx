@@ -59,6 +59,12 @@ export function ProviderCard({ provider, onEdit, onToggle, onSetDefault, onTest 
 
       <div className="flex items-center gap-2 text-xs text-muted-foreground mb-4">
         <span>{t("providers.auth")}: {provider.auth_mode}</span>
+        {provider.has_api_key && (
+          <>
+            <span className="text-border">·</span>
+            <span>{t("providers.apiKeyStored")}</span>
+          </>
+        )}
         {provider.api_key_ref && (
           <>
             <span className="text-border">·</span>

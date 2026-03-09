@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 from httpx import AsyncClient
 
-
 # ── POST /providers ─────────────────────────────────
 
 
@@ -15,6 +14,7 @@ class TestCreateProvider:
         resp = await api_client.post("/api/v1/providers", json={
             "name": "OpenAI",
             "type": "openai",
+            "api_key": "db-secret",
             "api_key_ref": "OPENAI_API_KEY",
         })
         assert resp.status_code == 201
@@ -23,6 +23,7 @@ class TestCreateProvider:
         assert data["slug"] == "openai"
         assert data["type"] == "openai"
         assert data["auth_mode"] == "api_key"
+        assert data["has_api_key"] is True
         assert data["enabled"] is True
         assert data["is_default"] is False
         assert data["health_status"] == "unknown"
@@ -123,12 +124,14 @@ class TestUpdateProvider:
         resp = await api_client.patch(f"/api/v1/providers/{pid}", json={
             "name": "Updated",
             "base_url": "https://new.api.com",
+            "api_key": "updated-secret",
         })
         assert resp.status_code == 200
         data = resp.json()
         assert data["name"] == "Updated"
         assert data["slug"] == "updated"
         assert data["base_url"] == "https://new.api.com"
+        assert data["has_api_key"] is True
 
     @pytest.mark.asyncio
     async def test_update_not_found(self, api_client: AsyncClient) -> None:

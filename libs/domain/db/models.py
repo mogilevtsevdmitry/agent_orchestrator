@@ -47,6 +47,7 @@ class ProviderModel(Base):
     base_url: Mapped[str] = mapped_column(Text, default="")
     auth_mode: Mapped[str] = mapped_column(String(20), default="api_key")
     api_key_ref: Mapped[str] = mapped_column(Text, default="")
+    api_key: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     health_status: Mapped[str] = mapped_column(String(20), default="unknown")

@@ -38,6 +38,7 @@ class ProviderService:
         *,
         base_url: str = "",
         auth_mode: str = "api_key",
+        api_key: str = "",
         api_key_ref: str = "",
         enabled: bool = True,
         is_default: bool = False,
@@ -50,6 +51,7 @@ class ProviderService:
             type=type,
             base_url=base_url,
             auth_mode=auth_mode,
+            api_key=api_key,
             api_key_ref=api_key_ref,
             enabled=enabled,
             is_default=is_default,
@@ -80,7 +82,7 @@ class ProviderService:
         """List all providers."""
         stmt = select(ProviderModel).order_by(ProviderModel.created_at.desc())
         if enabled_only:
-            stmt = stmt.where(ProviderModel.enabled == True)  # noqa: E712
+            stmt = stmt.where(ProviderModel.enabled == True)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
@@ -95,7 +97,7 @@ class ProviderService:
             return None
 
         allowed_fields = {
-            "name", "type", "base_url", "auth_mode", "api_key_ref",
+            "name", "type", "base_url", "auth_mode", "api_key", "api_key_ref",
         }
         for key, value in kwargs.items():
             if key in allowed_fields and value is not None:
@@ -148,18 +150,19 @@ class ProviderService:
 
         start = datetime.now(UTC)
         try:
-            # Resolve API key from environment variable
-            api_key = ""
-            if provider.api_key_ref:
-                api_key = os.environ.get(provider.api_key_ref, "")
+            # Prefer key stored in DB; keep env var support as fallback.
+            api_key = self._resolve_provider_api_key(provider)
 
             if provider.auth_mode == "api_key" and not api_key:
+                source_hint = "provider settings"
+                if provider.api_key_ref:
+                    source_hint = f"provider settings or env var: {provider.api_key_ref}"
                 raise ValueError(
-                    f"API key not found in env var: {provider.api_key_ref}"
+                    f"API key not configured in {source_hint}"
                 )
 
             # Try to import and call litellm for a minimal completion
-            import litellm  # noqa: F811
+            import litellm
 
             model_prefix = ""
             if provider.type == "openrouter":
@@ -260,6 +263,16 @@ class ProviderService:
         """Clear is_default flag from all providers."""
         await self.session.execute(
             update(ProviderModel)
-            .where(ProviderModel.is_default == True)  # noqa: E712
+            .where(ProviderModel.is_default == True)
             .values(is_default=False)
         )
+
+    @staticmethod
+    def _resolve_provider_api_key(provider: ProviderModel) -> str:
+        """Resolve API key from DB first, then from env by reference."""
+        db_key = (provider.api_key or "").strip()
+        if db_key:
+            return db_key
+        if provider.api_key_ref:
+            return os.environ.get(provider.api_key_ref, "")
+        return ""
