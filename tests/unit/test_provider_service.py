@@ -368,3 +368,39 @@ class TestProviderTestConnection:
         result = await svc.test_connection(p.id)
         assert result["ok"] is True
         assert called_kwargs["api_key"] == "db-secret"
+        assert called_kwargs["drop_params"] is True
+
+    @pytest.mark.asyncio
+    async def test_connection_openrouter_usage_param_fallback(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        svc = ProviderService(db_session)
+        p = await svc.create(
+            name="OpenRouter Fallback",
+            type="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="db-secret",
+        )
+
+        async def fail_acompletion(**_kwargs):
+            raise Exception("AsyncCompletions.create() got an unexpected keyword argument 'usage'")
+
+        fake_litellm = types.SimpleNamespace(acompletion=fail_acompletion)
+        monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+        called: dict[str, bool] = {"ok": False}
+
+        async def fake_fallback(_provider, _api_key):
+            called["ok"] = True
+
+        monkeypatch.setattr(
+            ProviderService,
+            "_test_openrouter_models_endpoint",
+            staticmethod(fake_fallback),
+        )
+
+        result = await svc.test_connection(p.id)
+        assert result["ok"] is True
+        assert called["ok"] is True

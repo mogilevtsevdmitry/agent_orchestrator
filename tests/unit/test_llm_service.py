@@ -51,6 +51,7 @@ async def test_complete_success() -> None:
     assert result.usage.tokens_out == 5
     assert result.usage.cost == 0.001
     mock_call.assert_called_once()
+    assert mock_call.call_args.kwargs["drop_params"] is True
 
 
 @pytest.mark.asyncio

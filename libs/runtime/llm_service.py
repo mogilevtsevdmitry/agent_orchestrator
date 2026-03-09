@@ -52,6 +52,7 @@ class LLMService:
                 messages=formatted_messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                drop_params=True,
                 **kwargs,
             )
         except litellm.RateLimitError as e:

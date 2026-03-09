@@ -195,13 +195,21 @@ class ProviderService:
                 "model": test_model,
                 "messages": [{"role": "user", "content": "ping"}],
                 "max_tokens": 5,
+                "drop_params": True,
             }
             if api_key:
                 kwargs["api_key"] = api_key
             if provider.base_url:
                 kwargs["api_base"] = provider.base_url
 
-            await litellm.acompletion(**kwargs)
+            try:
+                await litellm.acompletion(**kwargs)
+            except Exception as exc:
+                # Work around LiteLLM/OpenRouter param compatibility issues.
+                if provider.type == "openrouter" and "unexpected keyword argument 'usage'" in str(exc):
+                    await self._test_openrouter_models_endpoint(provider, api_key)
+                else:
+                    raise
 
             elapsed = int((datetime.now(UTC) - start).total_seconds() * 1000)
             provider.health_status = HealthStatus.HEALTHY
@@ -289,3 +297,17 @@ class ProviderService:
         if provider.api_key_ref:
             return os.environ.get(provider.api_key_ref, "")
         return ""
+
+    @staticmethod
+    async def _test_openrouter_models_endpoint(provider: ProviderModel, api_key: str) -> None:
+        """Fallback healthcheck for OpenRouter when chat completion call fails on params."""
+        import httpx
+
+        api_base = (provider.base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(f"{api_base}/models", headers=headers)
+            response.raise_for_status()
