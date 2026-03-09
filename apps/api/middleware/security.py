@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse
 from libs.domain.config import Settings, get_settings
 from libs.domain.tenancy import Role, TenantContext, clear_tenant, set_tenant
 
-_PUBLIC_PATHS = {"/health", "/docs", "/redoc", "/openapi.json"}
+_PUBLIC_PATHS = {"/docs", "/redoc", "/openapi.json"}
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -22,7 +22,12 @@ class APISecurityMiddleware(BaseHTTPMiddleware):
         settings = _settings_from_request(request)
         path = request.url.path
 
-        if not settings.auth_enabled or path in _PUBLIC_PATHS or path.startswith("/docs"):
+        if (
+            not settings.auth_enabled
+            or path in _PUBLIC_PATHS
+            or path.startswith("/docs")
+            or path.startswith("/health")
+        ):
             return await call_next(request)
 
         api_key = request.headers.get("x-api-key", "").strip()

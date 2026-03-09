@@ -139,6 +139,21 @@ class HealthResponse(BaseModel):
     version: str = "0.1.0"
 
 
+class HealthDetailsResponse(BaseModel):
+    status: str = "ok"
+    version: str = "0.1.0"
+    checks: dict[str, str] = {}
+    timestamp: datetime | None = None
+
+
+class MetricsSummaryResponse(BaseModel):
+    runs_total: int = 0
+    runs_by_status: dict[str, int] = {}
+    pending_approvals: int = 0
+    events_last_hour: int = 0
+    generated_at: datetime | None = None
+
+
 # ── Workspace ────────────────────────────────────────
 
 
