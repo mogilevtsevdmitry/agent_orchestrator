@@ -6,15 +6,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from libs.domain.enums import RunStatus, StepStatus
+from libs.domain.enums import ApprovalStatus, RunStatus, StepStatus
 from libs.engine.executor import ExecutionError, SequentialExecutor
 from libs.runtime.llm_models import LLMError, LLMResponse, LLMUsage
 
 
-def _make_run(run_id: str = "run-1", status: str = "created") -> MagicMock:
+def _make_run(run_id: str = "run-1", status: str = "created", config: dict | None = None) -> MagicMock:
     run = MagicMock()
     run.id = run_id
     run.status = status
+    run.config = config or {}
+    run.started_at = None
+    run.finished_at = None
     run.updated_at = None
     return run
 
@@ -36,18 +39,20 @@ def _make_step(
     step.order = order
     step.output_data = None
     step.error = None
+    step.step_type = "agent_step"
     step.started_at = None
     step.completed_at = None
     return step
 
 
-def _make_agent(name: str = "developer") -> MagicMock:
+def _make_agent(name: str = "developer", policies: dict | None = None) -> MagicMock:
     from libs.domain.schemas import AgentSchema, ModelProfile
 
     return AgentSchema(
         name=name,
         capabilities=["coding"],
         model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=4096),
+        policies=policies or {},
     )
 
 
@@ -236,6 +241,104 @@ async def test_execute_run_saves_ledger_and_artifacts(
     # session.add called for: LedgerEvent + Artifact + all Events
     add_calls = session.add.call_args_list
     assert len(add_calls) >= 2  # at least ledger + artifact
+
+
+@pytest.mark.asyncio
+async def test_execute_run_fails_on_policy_violation(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent(policies={"max_tokens_per_step": 10})}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert "Token limit exceeded" in step.error
+
+
+@pytest.mark.asyncio
+async def test_execute_run_fails_on_budget_exceeded(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run(config={"budget_limit": 0.0005})
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(executor, "_get_run_spent", return_value=0.0),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert step.error == "Run budget exceeded"
+
+
+@pytest.mark.asyncio
+async def test_execute_run_pauses_on_pending_approval_gate(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    step.step_type = "approval_gate"
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(executor, "_get_latest_approval", return_value=None),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.PAUSED
+    assert step.status == StepStatus.PAUSED
+    llm_service.complete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_run_completes_approved_approval_gate(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    step.step_type = "approval_gate"
+    agents = {"developer": _make_agent()}
+    approval = MagicMock(status=ApprovalStatus.APPROVED, reviewer="reviewer")
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(executor, "_get_latest_approval", return_value=approval),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.COMPLETED
+    assert step.status == StepStatus.COMPLETED
+    llm_service.complete.assert_not_awaited()
 
 
 def test_execution_error_is_exception() -> None:

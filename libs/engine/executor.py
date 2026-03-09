@@ -7,18 +7,22 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from libs.billing.budget import BudgetAlertLevel, BudgetGuard
 from libs.domain.db.models import (
+    ApprovalModel,
     ArtifactModel,
     EventModel,
     LedgerEventModel,
     RunModel,
     StepModel,
 )
-from libs.domain.enums import EventType, RunStatus, StepStatus
+from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus, StepType
 from libs.domain.schemas import AgentSchema, StepSchema
+from libs.engine.approval import ApprovalService
 from libs.engine.context_builder import ContextBuilder
 from libs.engine.state_machine import RunStateMachine, StepStateMachine
 from libs.observability.events import EventEmitter
+from libs.policies.engine import PolicyEngine, SpendLimitPolicy
 from libs.runtime.llm_models import LLMError
 from libs.runtime.llm_service import LLMService
 
@@ -59,13 +63,38 @@ class SequentialExecutor:
         # Get all steps ordered
         steps = await self._get_steps(run_id)
         prior_outputs: list[str] = []
+        budget_guard = self._build_budget_guard(run)
+        approval_service = ApprovalService(self.session)
+        if budget_guard:
+            spent = await self._get_run_spent(run_id)
+            if spent > 0:
+                budget_guard.record_cost(spent)
 
         try:
             for step_model in steps:
+                step_status = StepStatus(step_model.status)
+                if step_status == StepStatus.COMPLETED:
+                    content = (step_model.output_data or {}).get("content")
+                    if isinstance(content, str) and content:
+                        prior_outputs.append(content)
+                    continue
+
+                if step_model.step_type == StepType.APPROVAL_GATE:
+                    gate_state = await self._handle_approval_gate(
+                        step_model=step_model,
+                        run=run,
+                        emitter=emitter,
+                        approval_service=approval_service,
+                    )
+                    if gate_state == "paused":
+                        break
+                    if gate_state == "failed":
+                        raise ExecutionError(step_model.error or "Approval gate failed")
+                    prior_outputs.append("Approval gate passed")
+                    continue
+
                 # Activate step
-                StepStateMachine.validate_transition(StepStatus(step_model.status), StepStatus.READY)
-                step_model.status = StepStatus.READY
-                StepStateMachine.validate_transition(StepStatus(step_model.status), StepStatus.RUNNING)
+                self._activate_step(step_model)
                 step_model.status = StepStatus.RUNNING
                 step_model.started_at = datetime.now(UTC)
                 await self.session.flush()
@@ -75,15 +104,15 @@ class SequentialExecutor:
                 # Resolve agent
                 agent = agents.get(step_model.agent_name)
                 if not agent:
-                    step_model.status = StepStatus.FAILED
-                    step_model.error = f"Agent '{step_model.agent_name}' not found"
-                    emitter.emit(
-                        EventType.STEP_FAILED,
+                    self._mark_step_failed(
+                        step_model=step_model,
                         run_id=run_id,
-                        step_id=step_model.id,
-                        payload={"error": step_model.error},
+                        emitter=emitter,
+                        error=f"Agent '{step_model.agent_name}' not found",
                     )
-                    raise ExecutionError(step_model.error)
+                    raise ExecutionError(step_model.error or "Agent not found")
+
+                policy_engine = self._build_policy_engine(agent)
 
                 # Build context and call LLM
                 step_schema = StepSchema(
@@ -102,16 +131,28 @@ class SequentialExecutor:
                         max_tokens=agent.model_profile.max_tokens,
                     )
                 except LLMError as e:
-                    step_model.status = StepStatus.FAILED
-                    step_model.error = str(e)
-                    step_model.completed_at = datetime.now(UTC)
-                    emitter.emit(
-                        EventType.STEP_FAILED,
+                    self._mark_step_failed(
+                        step_model=step_model,
                         run_id=run_id,
-                        step_id=step_model.id,
-                        payload={"error": str(e)},
+                        emitter=emitter,
+                        error=str(e),
                     )
                     raise ExecutionError(str(e)) from e
+
+                post_policy = policy_engine.post_check(
+                    {
+                        "tokens_out": response.usage.tokens_out,
+                        "cost": response.usage.cost,
+                    }
+                )
+                if not post_policy.allowed:
+                    self._mark_step_failed(
+                        step_model=step_model,
+                        run_id=run_id,
+                        emitter=emitter,
+                        error="; ".join(post_policy.violations),
+                    )
+                    raise ExecutionError(step_model.error or "Policy check failed")
 
                 # Record LLM usage
                 emitter.emit(
@@ -151,6 +192,37 @@ class SequentialExecutor:
                 self.session.add(artifact)
                 emitter.emit(EventType.ARTIFACT_CREATED, run_id=run_id, step_id=step_model.id)
 
+                if budget_guard:
+                    budget_status = budget_guard.record_cost(response.usage.cost)
+                    if budget_status.alert_level == BudgetAlertLevel.WARNING:
+                        emitter.emit(
+                            EventType.BUDGET_WARNING,
+                            run_id=run_id,
+                            step_id=step_model.id,
+                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                        )
+                    elif budget_status.alert_level == BudgetAlertLevel.CRITICAL:
+                        emitter.emit(
+                            EventType.BUDGET_WARNING,
+                            run_id=run_id,
+                            step_id=step_model.id,
+                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                        )
+                    elif budget_status.alert_level == BudgetAlertLevel.EXCEEDED:
+                        emitter.emit(
+                            EventType.BUDGET_EXCEEDED,
+                            run_id=run_id,
+                            step_id=step_model.id,
+                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                        )
+                        self._mark_step_failed(
+                            step_model=step_model,
+                            run_id=run_id,
+                            emitter=emitter,
+                            error="Run budget exceeded",
+                        )
+                        raise ExecutionError("Run budget exceeded")
+
                 # Complete step
                 step_model.status = StepStatus.COMPLETED
                 step_model.output_data = {"content": response.content}  # type: ignore[assignment]
@@ -160,14 +232,16 @@ class SequentialExecutor:
                 prior_outputs.append(response.content)
 
             # All steps completed
-            run.status = RunStatus.COMPLETED
-            run.finished_at = datetime.now(UTC)
-            emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
+            if run.status == RunStatus.RUNNING:
+                run.status = RunStatus.COMPLETED
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
         except ExecutionError:
-            run.status = RunStatus.FAILED
-            run.finished_at = datetime.now(UTC)
-            emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "failed"})
+            if run.status != RunStatus.PAUSED:
+                run.status = RunStatus.FAILED
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "failed"})
 
         # Persist all events
         for event in emitter.events:
@@ -195,6 +269,121 @@ class SequentialExecutor:
             select(StepModel).where(StepModel.run_id == run_id).order_by(StepModel.order)
         )
         return list(result.scalars().all())
+
+    async def _get_run_spent(self, run_id: str) -> float:
+        result = await self.session.execute(
+            select(LedgerEventModel).where(LedgerEventModel.run_id == run_id)
+        )
+        return float(sum((event.cost or 0.0) for event in result.scalars().all()))
+
+    def _activate_step(self, step_model: StepModel) -> None:
+        status = StepStatus(step_model.status)
+        if status == StepStatus.PENDING:
+            StepStateMachine.validate_transition(status, StepStatus.READY)
+            step_model.status = StepStatus.READY
+            status = StepStatus.READY
+        elif status == StepStatus.FAILED:
+            StepStateMachine.validate_transition(status, StepStatus.READY)
+            step_model.status = StepStatus.READY
+            status = StepStatus.READY
+
+        StepStateMachine.validate_transition(StepStatus(step_model.status), StepStatus.RUNNING)
+
+    def _build_policy_engine(self, agent: AgentSchema) -> PolicyEngine:
+        engine = PolicyEngine()
+        max_tokens = int(agent.policies.get("max_tokens_per_step", 0))
+        max_cost = float(agent.policies.get("max_cost_per_step", 0.0))
+        if max_tokens or max_cost:
+            engine.add_rule(SpendLimitPolicy(max_tokens=max_tokens, max_cost=max_cost))
+        return engine
+
+    def _build_budget_guard(self, run: RunModel) -> BudgetGuard | None:
+        raw = (run.config or {}).get("budget_limit", 0)
+        try:
+            limit = float(raw)
+        except (TypeError, ValueError):
+            limit = 0.0
+        if limit <= 0:
+            return None
+        return BudgetGuard(budget=limit)
+
+    def _mark_step_failed(
+        self,
+        step_model: StepModel,
+        run_id: str,
+        emitter: EventEmitter,
+        error: str,
+    ) -> None:
+        step_model.status = StepStatus.FAILED
+        step_model.error = error
+        step_model.completed_at = datetime.now(UTC)
+        emitter.emit(
+            EventType.STEP_FAILED,
+            run_id=run_id,
+            step_id=step_model.id,
+            payload={"error": error},
+        )
+
+    async def _handle_approval_gate(
+        self,
+        step_model: StepModel,
+        run: RunModel,
+        emitter: EventEmitter,
+        approval_service: ApprovalService,
+    ) -> str:
+        run_id = run.id
+        approval = await self._get_latest_approval(step_model.id)
+
+        if not approval:
+            await approval_service.create_approval(step_id=step_model.id, run_id=run_id)
+            step_model.status = StepStatus.PAUSED
+            run.status = RunStatus.PAUSED
+            emitter.emit(EventType.APPROVAL_REQUESTED, run_id=run_id, step_id=step_model.id)
+            emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "paused"})
+            return "paused"
+
+        if approval.status == ApprovalStatus.PENDING:
+            step_model.status = StepStatus.PAUSED
+            run.status = RunStatus.PAUSED
+            emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "paused"})
+            return "paused"
+
+        if approval.status == ApprovalStatus.APPROVED:
+            step_model.status = StepStatus.COMPLETED
+            step_model.completed_at = datetime.now(UTC)
+            emitter.emit(
+                EventType.APPROVAL_DECIDED,
+                run_id=run_id,
+                step_id=step_model.id,
+                payload={"status": approval.status, "reviewer": approval.reviewer},
+            )
+            emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
+            return "approved"
+
+        step_model.status = StepStatus.FAILED
+        step_model.error = f"Approval {approval.status}"
+        step_model.completed_at = datetime.now(UTC)
+        emitter.emit(
+            EventType.APPROVAL_DECIDED,
+            run_id=run_id,
+            step_id=step_model.id,
+            payload={"status": approval.status, "reviewer": approval.reviewer},
+        )
+        emitter.emit(
+            EventType.STEP_FAILED,
+            run_id=run_id,
+            step_id=step_model.id,
+            payload={"error": step_model.error},
+        )
+        return "failed"
+
+    async def _get_latest_approval(self, step_id: str) -> ApprovalModel | None:
+        result = await self.session.execute(
+            select(ApprovalModel)
+            .where(ApprovalModel.step_id == step_id)
+            .order_by(ApprovalModel.created_at.desc())
+        )
+        return result.scalars().first()
 
 
 class ExecutionError(Exception):
