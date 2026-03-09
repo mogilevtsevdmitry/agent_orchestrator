@@ -3,8 +3,10 @@ from pathlib import Path
 from libs.domain.config import Settings
 
 
-def test_settings_defaults() -> None:
+def test_settings_defaults(monkeypatch) -> None:
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
     settings = Settings(
+        _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost/test",
         orchestrator_root_dir="/tmp/test_orch",
     )
@@ -14,8 +16,10 @@ def test_settings_defaults() -> None:
     assert settings.artifacts_dir == Path("/tmp/test_orch").resolve() / "storage" / "artifacts"
 
 
-def test_settings_expand_home() -> None:
+def test_settings_expand_home(monkeypatch) -> None:
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
     settings = Settings(
+        _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost/test",
         orchestrator_root_dir="~/my_orch",
     )
@@ -23,8 +27,10 @@ def test_settings_expand_home() -> None:
     assert settings.orchestrator_root_dir.is_absolute()
 
 
-def test_settings_ensure_dirs(tmp_path: Path) -> None:
+def test_settings_ensure_dirs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
     settings = Settings(
+        _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost/test",
         orchestrator_root_dir=str(tmp_path / "orch_test"),
     )
