@@ -53,6 +53,8 @@ class ContextBuilder:
 
     @staticmethod
     def _load_system_prompt(agent: AgentSchema) -> str:
+        if agent.system_prompt.strip():
+            return agent.system_prompt
         if agent.root_path:
             return load_system_prompt(Path(agent.root_path))
         return ""

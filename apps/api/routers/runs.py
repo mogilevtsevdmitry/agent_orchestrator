@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_config, get_db, get_run_dispatcher, get_tenant_context
+from apps.api.dependencies import get_db, get_run_dispatcher, get_tenant_context
 from apps.api.schemas.requests import CreateRunRequest
 from apps.api.schemas.responses import (
     ArtifactResponse,
@@ -22,7 +22,6 @@ from apps.api.schemas.responses import (
     StepResponse,
     UsageResponse,
 )
-from libs.domain.config import Settings
 from libs.domain.db.models import (
     ArtifactModel,
     EventModel,
@@ -33,6 +32,7 @@ from libs.domain.db.models import (
 )
 from libs.domain.enums import RunStatus, StepStatus
 from libs.domain.tenancy import TenantContext
+from libs.registry.service import AgentRegistryService
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
 
@@ -76,13 +76,15 @@ def _step_response(s: StepModel) -> StepResponse:
 async def create_run(
     body: CreateRunRequest,
     db: AsyncSession = Depends(get_db),
-    config: Settings = Depends(get_config),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
-    from libs.registry.loader import scan_agents_dir
-
-    agents = scan_agents_dir(config.agents_dir)
+    registry = AgentRegistryService(db)
+    workspace_filter = tenant_context.tenant_id if tenant_context else None
+    agents = await registry.list_runtime_agents(
+        enabled_only=True,
+        workspace_id=workspace_filter,
+    )
     agents_map = {a.name: a for a in agents}
 
     # Pick agent
@@ -93,7 +95,7 @@ async def create_run(
     elif agents:
         agent_name = agents[0].name
     else:
-        raise HTTPException(status_code=400, detail="No agents available")
+        raise HTTPException(status_code=400, detail="No enabled agents available in database")
 
     if body.idempotency_key:
         stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)

@@ -50,6 +50,20 @@ class AgentRegistryService:
         models = await self.repo.find_by_capability(capability)
         return [self._to_schema(m) for m in models]
 
+    async def list_runtime_agents(
+        self,
+        *,
+        enabled_only: bool = True,
+        workspace_id: str | None = None,
+        provider_id: str | None = None,
+    ) -> list[AgentSchema]:
+        models = await self.list_all(
+            enabled_only=enabled_only,
+            workspace_id=workspace_id,
+            provider_id=provider_id,
+        )
+        return [self._to_schema(m) for m in models]
+
     # ── CRUD ──────────────────────────────────────────────
 
     async def create(self, **kwargs: object) -> AgentModel:
@@ -62,6 +76,21 @@ class AgentRegistryService:
         if existing:
             raise ValueError(f"Agent with name '{name}' already exists")
 
+        model_name = str(kwargs.get("model_name", "") or "").strip() or "gpt-4o-mini"
+        temperature = float(kwargs.get("temperature", 0.3))  # type: ignore[arg-type]
+        max_tokens = int(kwargs.get("max_tokens", 4096))  # type: ignore[arg-type]
+        profile_from_payload = kwargs.get("model_profile")
+        if isinstance(profile_from_payload, dict):
+            model_name = str(profile_from_payload.get("model_name", model_name) or model_name)
+            temperature = float(profile_from_payload.get("temperature", temperature))
+            max_tokens = int(profile_from_payload.get("max_tokens", max_tokens))
+
+        model_profile = {
+            "model_name": model_name,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+
         agent_id = str(uuid.uuid4())
         model = AgentModel(
             id=agent_id,
@@ -71,7 +100,7 @@ class AgentRegistryService:
             version=str(kwargs.get("version", "0.0.1")),
             role=str(kwargs.get("role", "")),
             capabilities=kwargs.get("capabilities", []),
-            model_profile=kwargs.get("model_profile", {}),
+            model_profile=model_profile,
             tool_grants=kwargs.get("tool_grants", []),
             policies=kwargs.get("policies", {}),
             root_path=str(kwargs.get("root_path", "")),
@@ -79,9 +108,9 @@ class AgentRegistryService:
             system_prompt=str(kwargs.get("system_prompt", "")),
             prompt_source=str(kwargs.get("prompt_source", "manual")),
             provider_id=kwargs.get("provider_id"),
-            model_name=str(kwargs.get("model_name", "")),
-            temperature=float(kwargs.get("temperature", 0.3)),  # type: ignore[arg-type]
-            max_tokens=int(kwargs.get("max_tokens", 4096)),  # type: ignore[arg-type]
+            model_name=model_name,
+            temperature=temperature,
+            max_tokens=max_tokens,
             enabled=bool(kwargs.get("enabled", True)),
             tags_json=kwargs.get("tags_json", []),
             workspace_id=kwargs.get("workspace_id"),
@@ -111,6 +140,22 @@ class AgentRegistryService:
                 model.slug = _slugify(str(value))
             if hasattr(model, key):
                 setattr(model, key, value)
+
+        # Keep legacy JSON profile in sync with explicit model fields.
+        profile_from_payload = kwargs.get("model_profile")
+        if isinstance(profile_from_payload, dict):
+            if "model_name" not in kwargs and "model_name" in profile_from_payload:
+                model.model_name = str(profile_from_payload.get("model_name", model.model_name) or model.model_name)
+            if "temperature" not in kwargs and "temperature" in profile_from_payload:
+                model.temperature = float(profile_from_payload.get("temperature", model.temperature))
+            if "max_tokens" not in kwargs and "max_tokens" in profile_from_payload:
+                model.max_tokens = int(profile_from_payload.get("max_tokens", model.max_tokens))
+
+        model.model_profile = {
+            "model_name": model.model_name or "gpt-4o-mini",
+            "temperature": float(model.temperature),
+            "max_tokens": int(model.max_tokens),
+        }
 
         await self.session.commit()
         await self.session.refresh(model)
@@ -161,6 +206,13 @@ class AgentRegistryService:
     def _to_schema(model: AgentModel) -> AgentSchema:
         from libs.domain.schemas import ModelProfile
 
+        raw_profile = model.model_profile or {}
+        model_profile = ModelProfile(
+            model_name=(model.model_name or raw_profile.get("model_name") or "gpt-4o-mini"),
+            temperature=float(model.temperature if model.temperature is not None else raw_profile.get("temperature", 0.3)),
+            max_tokens=int(model.max_tokens if model.max_tokens is not None else raw_profile.get("max_tokens", 4096)),
+        )
+
         return AgentSchema(
             id=model.id,
             name=model.name,
@@ -169,7 +221,7 @@ class AgentRegistryService:
             version=model.version,
             role=getattr(model, "role", ""),
             capabilities=model.capabilities,
-            model_profile=ModelProfile(**model.model_profile) if model.model_profile else ModelProfile(),
+            model_profile=model_profile,
             tool_grants=model.tool_grants,
             policies=model.policies,
             root_path=model.root_path,
@@ -177,9 +229,9 @@ class AgentRegistryService:
             system_prompt=getattr(model, "system_prompt", ""),
             prompt_source=getattr(model, "prompt_source", "file"),
             provider_id=getattr(model, "provider_id", None),
-            model_name=getattr(model, "model_name", ""),
-            temperature=getattr(model, "temperature", 0.3),
-            max_tokens=getattr(model, "max_tokens", 4096),
+            model_name=model_profile.model_name,
+            temperature=model_profile.temperature,
+            max_tokens=model_profile.max_tokens,
             enabled=getattr(model, "enabled", True),
             tags_json=getattr(model, "tags_json", []),
             quality_score=model.quality_score,

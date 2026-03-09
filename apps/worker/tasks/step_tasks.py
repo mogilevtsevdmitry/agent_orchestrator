@@ -34,15 +34,16 @@ async def _execute_run(run_id: str) -> dict:
     from libs.domain.config import get_settings
     from libs.domain.db.base import get_session_factory
     from libs.engine.executor import SequentialExecutor
-    from libs.registry.loader import scan_agents_dir
+    from libs.registry.service import AgentRegistryService
     from libs.runtime.llm_service import LLMService
 
     settings = get_settings()
-    agents = scan_agents_dir(settings.agents_dir)
-    agents_map = {a.name: a for a in agents}
 
     factory = get_session_factory(settings.database_url)
     async with factory() as session:
+        registry = AgentRegistryService(session)
+        agents = await registry.list_runtime_agents(enabled_only=False)
+        agents_map = {a.name: a for a in agents}
         llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
         await executor.execute_run(run_id, agents_map)

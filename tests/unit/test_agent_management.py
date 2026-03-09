@@ -49,6 +49,9 @@ class TestCreateAgent:
         assert agent.model_name == "gpt-4o"
         assert agent.temperature == 0.7
         assert agent.max_tokens == 8192
+        assert agent.model_profile["model_name"] == "gpt-4o"
+        assert agent.model_profile["temperature"] == 0.7
+        assert agent.model_profile["max_tokens"] == 8192
 
     @pytest.mark.asyncio
     async def test_create_duplicate(self, db_session: AsyncSession) -> None:
@@ -95,6 +98,16 @@ class TestUpdateAgent:
         svc = AgentRegistryService(db_session)
         result = await svc.update("nope", name="X")
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_update_syncs_model_profile(self, db_session: AsyncSession) -> None:
+        svc = AgentRegistryService(db_session)
+        created = await svc.create(name="Runtime Config")
+        updated = await svc.update(created.id, model_name="claude-3-5-sonnet", temperature=0.2, max_tokens=2048)
+        assert updated is not None
+        assert updated.model_profile["model_name"] == "claude-3-5-sonnet"
+        assert updated.model_profile["temperature"] == 0.2
+        assert updated.model_profile["max_tokens"] == 2048
 
 
 class TestEnableDisable:

@@ -13,12 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apps.api.main import app
 from libs.domain.config import Settings
 from libs.domain.db.models import (
-    ArtifactModel,
     ApprovalModel,
+    ArtifactModel,
     LogEventModel,
     RunModel,
     StepModel,
 )
+from libs.registry.service import AgentRegistryService
 
 
 async def _seed_run(db: AsyncSession, status: str = "running") -> tuple[str, str]:
@@ -31,6 +32,18 @@ async def _seed_run(db: AsyncSession, status: str = "running") -> tuple[str, str
     ))
     await db.commit()
     return run_id, step_id
+
+
+async def _seed_agent(db: AsyncSession, name: str = "runtime-agent") -> str:
+    svc = AgentRegistryService(db)
+    agent = await svc.create(
+        name=name,
+        model_name="gpt-4o-mini",
+        temperature=0.3,
+        max_tokens=4096,
+        enabled=True,
+    )
+    return agent.name
 
 
 def _override_db(db_session):
@@ -67,6 +80,7 @@ class TestCreateRunOrchestration:
     async def test_create_run_queues_execution(self, api_client: AsyncClient, db_session: AsyncSession):
         _override_db(db_session)
         _override_config_with_examples()
+        await _seed_agent(db_session)
 
         resp = await api_client.post("/api/v1/runs", json={"user_task": "Implement feature"})
         assert resp.status_code == 201
@@ -76,6 +90,7 @@ class TestCreateRunOrchestration:
     async def test_create_run_idempotency_key(self, api_client: AsyncClient, db_session: AsyncSession):
         _override_db(db_session)
         _override_config_with_examples()
+        await _seed_agent(db_session)
 
         payload = {"user_task": "Build report", "idempotency_key": "run-create-123"}
         first = await api_client.post("/api/v1/runs", json=payload)
