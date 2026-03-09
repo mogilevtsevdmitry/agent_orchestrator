@@ -3,10 +3,13 @@ from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_ENV_PATH = _PROJECT_ROOT / ".env"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_ENV_PATH),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -16,7 +19,7 @@ class Settings(BaseSettings):
     default_model: str = "gpt-4o-mini"
 
     # Database
-    database_url: str = "postgresql+asyncpg://orch_user:orch_pass@localhost:5433/agent_orchestrator"
+    database_url: str = "postgresql+asyncpg://orch_user:orch_pass@localhost:54332/agent_orchestrator"
 
     # Redis
     redis_url: str = "redis://localhost:6379/0"
