@@ -28,6 +28,7 @@ env/
 
 # Storage (runtime data)
 storage/
+backups/
 
 # OS
 .DS_Store

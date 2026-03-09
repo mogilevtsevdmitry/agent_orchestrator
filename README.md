@@ -275,6 +275,31 @@ When `AUTH_ENABLED=true`, all API routes except `/health`, `/docs`, `/redoc`, `/
 Approval decisions (`/api/v1/approvals/{id}/approve|reject`) require reviewer/admin privileges.
 
 
+## Operations
+
+Operational procedures are documented in:
+
+- `docs/ops/README.md`
+- `docs/ops/release_checklist.md`
+- `docs/ops/incident_response.md`
+- `docs/ops/runbooks/*.md`
+
+Production helper scripts:
+
+```bash
+# Create DB backup (custom pg_dump format)
+scripts/ops/backup_db.sh --output-dir backups/manual
+
+# Restore backup to target DB
+scripts/ops/restore_db.sh --file backups/manual/<backup>.dump --db-name agent_orchestrator
+
+# Run backup/restore drill (restores into temporary DB)
+scripts/ops/drill_backup_restore.sh
+
+# Post-deploy smoke checks
+scripts/ops/smoke_check.sh
+```
+
 ## Running Tests
 
 ```bash
