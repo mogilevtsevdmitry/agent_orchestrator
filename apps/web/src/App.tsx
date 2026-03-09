@@ -4,6 +4,7 @@ import { DashboardPage } from "@/components/dashboard/dashboard-page";
 import { AgentsPage } from "@/components/agents/agents-page";
 import { AgentDetailPage } from "@/components/agents/agent-detail-page";
 import { RunsPage } from "@/components/runs/runs-page";
+import { NewRunPage } from "@/components/runs/new-run-page";
 import { RunDetailPage } from "@/components/run-detail/run-detail-page";
 import { ApprovalsPage } from "@/components/approvals/approvals-page";
 import { SettingsPage } from "@/components/settings/settings-page";
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="/agents" element={<AgentsPage />} />
         <Route path="/agents/:id" element={<AgentDetailPage />} />
         <Route path="/runs" element={<RunsPage />} />
+        <Route path="/runs/new" element={<NewRunPage />} />
         <Route path="/runs/:id" element={<RunDetailPage />} />
         <Route path="/providers" element={<ProvidersPage />} />
         <Route path="/knowledge" element={<KnowledgeSourcesPage />} />

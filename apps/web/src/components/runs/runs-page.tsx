@@ -1,17 +1,17 @@
 import { useState } from "react";
 import { Play, Plus } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 import { useRuns } from "@/hooks/use-runs";
 import { RUN_STATUSES } from "@/lib/constants";
 import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { RunTable } from "./run-table";
-import { CreateRunDialog } from "./create-run-dialog";
 
 export function RunsPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const [statusFilter, setStatusFilter] = useState<string>("");
-  const [dialogOpen, setDialogOpen] = useState(false);
 
   const runsQuery = useRuns(statusFilter ? { status: statusFilter } : undefined);
   const runs = runsQuery.data ?? [];
@@ -20,7 +20,7 @@ export function RunsPage() {
     <div>
       <PageHeader title={t("runs.title")} description={t("runs.description")}>
         <button
-          onClick={() => setDialogOpen(true)}
+          onClick={() => navigate("/runs/new")}
           className="inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium hover:bg-primary/90 transition-colors"
         >
           <Plus className="h-4 w-4" />
@@ -60,8 +60,6 @@ export function RunsPage() {
       ) : (
         <RunTable runs={runs} />
       )}
-
-      <CreateRunDialog open={dialogOpen} onOpenChange={setDialogOpen} />
     </div>
   );
 }

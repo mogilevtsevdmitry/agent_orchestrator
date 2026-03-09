@@ -24,7 +24,10 @@ export function BreadcrumbNav() {
     const parts = pathname.split("/").filter(Boolean);
     const crumbs: Crumb[] = [{ label: t("nav.dashboard"), path: "/" }];
 
-    if (parts[0] === "runs" && parts[1]) {
+    if (parts[0] === "runs" && parts[1] === "new") {
+      crumbs.push({ label: t("nav.runs"), path: "/runs" });
+      crumbs.push({ label: t("runs.newRun") });
+    } else if (parts[0] === "runs" && parts[1]) {
       crumbs.push({ label: t("nav.runs"), path: "/runs" });
       crumbs.push({ label: truncateId(parts[1], 8) });
     } else if (routeKeys[parts[0]]) {
