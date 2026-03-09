@@ -14,6 +14,10 @@ def create_celery_app() -> Celery:
         "agent_orchestrator",
         broker=settings.redis_url,
         backend=settings.redis_url,
+        include=[
+            "apps.worker.tasks.step_tasks",
+            "apps.worker.tasks.event_tasks",
+        ],
     )
 
     app.conf.update(
@@ -30,13 +34,11 @@ def create_celery_app() -> Celery:
             "low": {"exchange": "low", "routing_key": "low"},
         },
         task_routes={
-            "apps.worker.tasks.step_tasks.execute_run": {"queue": "default"},
-            "apps.worker.tasks.step_tasks.execute_step": {"queue": "default"},
-            "apps.worker.tasks.event_tasks.process_event": {"queue": "low"},
+            "execute_run": {"queue": "default"},
+            "execute_step": {"queue": "default"},
+            "process_event": {"queue": "low"},
         },
     )
-
-    app.autodiscover_tasks(["apps.worker.tasks"])
 
     return app
 
