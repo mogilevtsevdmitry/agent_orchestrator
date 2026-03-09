@@ -17,6 +17,36 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy apps/ libs/
 
+  migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: agent_orchestrator_test
+          POSTGRES_USER: orch_user
+          POSTGRES_PASSWORD: orch_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orch_user"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://orch_user:orch_pass@localhost:5432/agent_orchestrator_test
+      REDIS_URL: redis://localhost:6379/0
+      ORCHESTRATOR_ROOT_DIR: /tmp/agent_orchestrator_test
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-extras
+      - run: uv run alembic upgrade head
+      - run: uv run alembic downgrade base
+      - run: uv run alembic upgrade head
+
   test:
     runs-on: ubuntu-latest
     services:
@@ -44,3 +74,18 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --all-extras
       - run: uv run pytest tests/ -v --cov=apps --cov=libs --cov-report=term-missing
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run build
