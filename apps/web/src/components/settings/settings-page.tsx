@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/shared/page-header";
 import { cn } from "@/lib/utils";
 import { WorkspacesSection } from "@/components/workspaces/workspaces-section";
 import { PermissionsSection } from "@/components/permissions/permissions-section";
+import { GitHubConnectionsSection } from "@/components/settings/github-connections-section";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
@@ -78,6 +79,9 @@ export function SettingsPage() {
 
         {/* Permission Profiles Section */}
         <PermissionsSection />
+
+        {/* GitHub Connections Section */}
+        <GitHubConnectionsSection />
 
         {/* System Status Card */}
         <div className="rounded-xl border border-border bg-card p-6">

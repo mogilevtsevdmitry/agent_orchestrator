@@ -135,6 +135,14 @@ class SyncModelsRequest(BaseModel):
     models: list[ModelEntry] = Field(..., description="Models to sync")
 
 
+# ── GitHub ──────────────────────────────────────────
+
+
+class GitHubOAuthExchangeRequest(BaseModel):
+    code: str = Field(min_length=1, description="OAuth code from GitHub callback")
+    redirect_uri: str | None = Field(None, description="Redirect URI used in OAuth flow")
+
+
 # ── Permission Profile ──────────────────────────────
 
 

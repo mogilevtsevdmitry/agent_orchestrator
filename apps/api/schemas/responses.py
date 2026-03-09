@@ -302,6 +302,39 @@ class ProviderTestResponse(BaseModel):
     latency_ms: int = 0
 
 
+# ── GitHub ──────────────────────────────────────────
+
+
+class GitHubOAuthUrlResponse(BaseModel):
+    authorize_url: str
+
+
+class GitHubConnectionResponse(BaseModel):
+    id: str
+    github_user_id: int
+    login: str
+    name: str = ""
+    avatar_url: str = ""
+    html_url: str = ""
+    token_type: str = "bearer"
+    scope: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class GitHubRepositoryResponse(BaseModel):
+    id: int | None = None
+    name: str = ""
+    full_name: str = ""
+    private: bool = False
+    default_branch: str = ""
+    html_url: str = ""
+    clone_url: str = ""
+    ssh_url: str = ""
+    updated_at: str | None = None
+    owner_login: str = ""
+
+
 # ── Permission Profile ──────────────────────────────
 
 

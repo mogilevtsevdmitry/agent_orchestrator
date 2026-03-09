@@ -433,6 +433,43 @@ export interface ProviderTestResponse {
   latency_ms: number;
 }
 
+// ── GitHub ──────────────────────────────────────────
+
+export interface GitHubOAuthUrlResponse {
+  authorize_url: string;
+}
+
+export interface GitHubConnectionResponse {
+  id: string;
+  github_user_id: number;
+  login: string;
+  name: string;
+  avatar_url: string;
+  html_url: string;
+  token_type: string;
+  scope: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface GitHubRepositoryResponse {
+  id: number | null;
+  name: string;
+  full_name: string;
+  private: boolean;
+  default_branch: string;
+  html_url: string;
+  clone_url: string;
+  ssh_url: string;
+  updated_at: string | null;
+  owner_login: string;
+}
+
+export interface ExchangeGitHubOAuthCodeRequest {
+  code: string;
+  redirect_uri?: string;
+}
+
 // ── Permission Profile ──────────────────────────────
 
 export interface PermissionProfileResponse {
@@ -872,6 +909,20 @@ export const api = {
     request<ProviderModelResponse[]>(`/api/v1/providers/${id}/models`),
   syncProviderModels: (id: string, data: SyncModelsRequest) =>
     request<ProviderModelResponse[]>(`/api/v1/providers/${id}/models`, { method: "PUT", body: JSON.stringify(data) }),
+
+  // GitHub
+  getGitHubOAuthUrl: (params?: { redirect_uri?: string; state?: string; scope?: string }) =>
+    request<GitHubOAuthUrlResponse>(`/api/v1/github/oauth/url${buildQuery(params as Record<string, string | number | undefined>)}`),
+  exchangeGitHubOAuthCode: (data: ExchangeGitHubOAuthCodeRequest) =>
+    request<GitHubConnectionResponse>("/api/v1/github/oauth/exchange", { method: "POST", body: JSON.stringify(data) }),
+  listGitHubConnections: () =>
+    request<GitHubConnectionResponse[]>("/api/v1/github/connections"),
+  deleteGitHubConnection: (id: string) =>
+    request<void>(`/api/v1/github/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listGitHubRepositories: (id: string, params?: { per_page?: number; page?: number }) =>
+    request<GitHubRepositoryResponse[]>(
+      `/api/v1/github/connections/${encodeURIComponent(id)}/repositories${buildQuery(params as Record<string, string | number | undefined>)}`
+    ),
 
   // Permission Profiles
   listPermissionProfiles: (enabledOnly?: boolean) =>

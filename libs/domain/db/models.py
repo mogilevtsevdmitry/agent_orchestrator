@@ -81,6 +81,23 @@ class ProviderModelModel(Base):
     )
 
 
+class GitHubConnectionModel(Base):
+    __tablename__ = "github_connections"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    github_user_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True, index=True)
+    login: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    avatar_url: Mapped[str] = mapped_column(Text, default="")
+    html_url: Mapped[str] = mapped_column(Text, default="")
+    access_token: Mapped[str] = mapped_column(Text, nullable=False)
+    token_type: Mapped[str] = mapped_column(String(50), default="bearer")
+    scope: Mapped[str] = mapped_column(Text, default="")
+    metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 class PermissionProfileModel(Base):
     __tablename__ = "permission_profiles"
 

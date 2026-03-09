@@ -8,6 +8,7 @@ from apps.api.routers import (
     agents,
     approvals,
     filesystem,
+    github,
     health,
     knowledge,
     permissions,
@@ -41,6 +42,7 @@ app.include_router(runs.router)
 app.include_router(approvals.router)
 app.include_router(workspaces.router)
 app.include_router(providers.router)
+app.include_router(github.router)
 app.include_router(permissions.router)
 app.include_router(knowledge.router)
 app.include_router(filesystem.router)

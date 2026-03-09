@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     default_tenant_id: str = "default"
     data_retention_days: int = 30
 
+    # GitHub OAuth
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    github_oauth_scope: str = "repo read:user"
+
     @field_validator("orchestrator_root_dir", mode="before")
     @classmethod
     def expand_root_dir(cls, v: str | Path) -> Path:
