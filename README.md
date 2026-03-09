@@ -230,6 +230,10 @@ All settings are managed via environment variables (`.env` file):
 | `ANTHROPIC_API_KEY`     | *(empty)*                  | Anthropic (Claude) API key       |
 | `OPENROUTER_API_KEY`    | *(empty)*                  | OpenRouter API key (200+ models) |
 | `LITELLM_API_BASE`      | *(empty)*                  | Optional: LiteLLM proxy URL      |
+| `AUTH_ENABLED`          | `false`                    | Enable API key auth + RBAC       |
+| `API_KEYS`              | *(empty)*                  | Comma-separated user API keys    |
+| `ADMIN_API_KEYS`        | *(empty)*                  | Comma-separated admin API keys   |
+| `DEFAULT_TENANT_ID`     | `default`                  | Fallback tenant id               |
 
 
 ### LLM Providers
@@ -258,6 +262,17 @@ Model names in `agent.yaml` follow LiteLLM format:
 | Anthropic  | `anthropic/claude-sonnet-4-20250514`, `anthropic/claude-3-5-haiku-20241022` |
 | OpenRouter | `openrouter/google/gemini-2.0-flash`, `openrouter/meta-llama/llama-3-70b`   |
 
+### API Security
+
+When `AUTH_ENABLED=true`, all API routes except `/health`, `/docs`, `/redoc`, `/openapi.json` require:
+
+- `X-API-Key` — key from `API_KEYS` or `ADMIN_API_KEYS`
+- `X-Tenant-Id` — optional tenant id (`DEFAULT_TENANT_ID` is used if absent)
+- `X-User-Roles` — optional comma-separated roles (`owner,admin,operator,reviewer,viewer`)
+
+`POST/PUT/PATCH/DELETE` require write-capable roles.  
+Approval decisions (`/api/v1/approvals/{id}/approve|reject`) require reviewer/admin privileges.
+
 
 ## Running Tests
 
@@ -280,4 +295,3 @@ uv run pytest tests/ --cov=libs --cov=apps --cov-report=term-missing
 - **LiteLLM SDK** — direct calls to OpenAI, Anthropic, OpenRouter (200+ models) with cost tracking, retries, fallbacks
 - **Multi-tenant RBAC** — tenant isolation with owner/admin/operator/reviewer/viewer roles
 - **Event Sourcing** — full audit trail of every state transition, LLM call, and artifact creation
-

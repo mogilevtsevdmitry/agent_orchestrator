@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_config, get_db, get_run_dispatcher
+from apps.api.dependencies import get_config, get_db, get_run_dispatcher, get_tenant_context
 from apps.api.schemas.requests import CreateRunRequest
 from apps.api.schemas.responses import (
     ArtifactResponse,
@@ -32,6 +32,7 @@ from libs.domain.db.models import (
     StepModel,
 )
 from libs.domain.enums import RunStatus, StepStatus
+from libs.domain.tenancy import TenantContext
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
 
@@ -77,6 +78,7 @@ async def create_run(
     db: AsyncSession = Depends(get_db),
     config: Settings = Depends(get_config),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
     from libs.registry.loader import scan_agents_dir
 
@@ -94,9 +96,10 @@ async def create_run(
         raise HTTPException(status_code=400, detail="No agents available")
 
     if body.idempotency_key:
-        existing = await db.execute(
-            select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
-        )
+        stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
+        if tenant_context:
+            stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+        existing = await db.execute(stmt)
         run = existing.scalar_one_or_none()
         if run:
             return _run_response(run)
@@ -110,6 +113,7 @@ async def create_run(
         idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
         config=body.config or {},
+        workspace_id=tenant_context.tenant_id if tenant_context else None,
     )
     db.add(run)
 
@@ -128,9 +132,10 @@ async def create_run(
     except IntegrityError as exc:
         await db.rollback()
         if body.idempotency_key:
-            existing = await db.execute(
-                select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
-            )
+            stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
+            if tenant_context:
+                stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+            existing = await db.execute(stmt)
             run = existing.scalar_one_or_none()
             if run:
                 return _run_response(run)
@@ -155,10 +160,13 @@ async def list_runs(
     limit: int = 20,
     offset: int = 0,
     db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> list[RunResponse]:
     stmt = select(RunModel).order_by(RunModel.created_at.desc()).offset(offset).limit(limit)
     if status:
         stmt = stmt.where(RunModel.status == status)
+    if tenant_context:
+        stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
 
     result = await db.execute(stmt)
     runs = result.scalars().all()
@@ -166,11 +174,12 @@ async def list_runs(
 
 
 @router.get("/{run_id}", response_model=RunDetailResponse)
-async def get_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunDetailResponse:
-    run_result = await db.execute(select(RunModel).where(RunModel.id == run_id))
-    run = run_result.scalar_one_or_none()
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+async def get_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> RunDetailResponse:
+    run = await _get_run_or_404(run_id, db, tenant_context)
 
     steps_result = await db.execute(
         select(StepModel).where(StepModel.run_id == run_id).order_by(StepModel.order)
@@ -184,8 +193,12 @@ async def get_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunDetailR
 
 
 @router.get("/{run_id}/steps", response_model=list[StepResponse])
-async def get_run_steps(run_id: str, db: AsyncSession = Depends(get_db)) -> list[StepResponse]:
-    await _get_run_or_404(run_id, db)
+async def get_run_steps(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> list[StepResponse]:
+    await _get_run_or_404(run_id, db, tenant_context)
     result = await db.execute(
         select(StepModel).where(StepModel.run_id == run_id).order_by(StepModel.order)
     )
@@ -193,8 +206,12 @@ async def get_run_steps(run_id: str, db: AsyncSession = Depends(get_db)) -> list
 
 
 @router.post("/{run_id}/pause")
-async def pause_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
-    run = await _get_run_or_404(run_id, db)
+async def pause_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> dict:
+    run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status != RunStatus.RUNNING:
         raise HTTPException(status_code=400, detail="Run is not running")
     run.status = RunStatus.PAUSED
@@ -207,8 +224,9 @@ async def resume_run(
     run_id: str,
     db: AsyncSession = Depends(get_db),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> dict:
-    run = await _get_run_or_404(run_id, db)
+    run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status != RunStatus.PAUSED:
         raise HTTPException(status_code=400, detail="Run is not paused")
 
@@ -224,8 +242,12 @@ async def resume_run(
 
 
 @router.post("/{run_id}/cancel")
-async def cancel_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
-    run = await _get_run_or_404(run_id, db)
+async def cancel_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> dict:
+    run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status in (RunStatus.COMPLETED, RunStatus.CANCELLED):
         raise HTTPException(status_code=400, detail=f"Run is already {run.status}")
     run.status = RunStatus.CANCELLED
@@ -238,9 +260,10 @@ async def retry_run(
     run_id: str,
     db: AsyncSession = Depends(get_db),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
     """Retry a failed run by resetting its failed step and re-running."""
-    run = await _get_run_or_404(run_id, db)
+    run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status != RunStatus.FAILED:
         raise HTTPException(status_code=400, detail="Only failed runs can be retried")
     # Reset failed steps to pending
@@ -271,9 +294,13 @@ async def retry_run(
 
 
 @router.post("/{run_id}/replan", response_model=RunResponse)
-async def replan_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunResponse:
+async def replan_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> RunResponse:
     """Replan a run by clearing all steps and resetting to CREATED status."""
-    run = await _get_run_or_404(run_id, db)
+    run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status in (RunStatus.RUNNING,):
         raise HTTPException(status_code=400, detail="Cannot replan a running run")
     # Remove all existing steps
@@ -289,7 +316,12 @@ async def replan_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunResp
 
 
 @router.get("/{run_id}/events", response_model=list[EventResponse])
-async def get_run_events(run_id: str, db: AsyncSession = Depends(get_db)) -> list[EventResponse]:
+async def get_run_events(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> list[EventResponse]:
+    await _get_run_or_404(run_id, db, tenant_context)
     result = await db.execute(
         select(EventModel).where(EventModel.run_id == run_id).order_by(EventModel.timestamp)
     )
@@ -315,8 +347,9 @@ async def get_run_logs(
     event_type: str | None = None,
     limit: int = 100,
     db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> list[LogEventResponse]:
-    await _get_run_or_404(run_id, db)
+    await _get_run_or_404(run_id, db, tenant_context)
     stmt = (
         select(LogEventModel)
         .where(LogEventModel.run_id == run_id)
@@ -351,8 +384,9 @@ async def get_run_logs(
 async def get_run_artifacts(
     run_id: str,
     db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> list[ArtifactResponse]:
-    await _get_run_or_404(run_id, db)
+    await _get_run_or_404(run_id, db, tenant_context)
     result = await db.execute(
         select(ArtifactModel)
         .where(ArtifactModel.run_id == run_id)
@@ -375,7 +409,12 @@ async def get_run_artifacts(
 
 
 @router.get("/{run_id}/usage", response_model=UsageResponse)
-async def get_run_usage(run_id: str, db: AsyncSession = Depends(get_db)) -> UsageResponse:
+async def get_run_usage(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> UsageResponse:
+    await _get_run_or_404(run_id, db, tenant_context)
     result = await db.execute(
         select(LedgerEventModel).where(LedgerEventModel.run_id == run_id)
     )
@@ -405,8 +444,15 @@ async def get_run_usage(run_id: str, db: AsyncSession = Depends(get_db)) -> Usag
     )
 
 
-async def _get_run_or_404(run_id: str, db: AsyncSession) -> RunModel:
-    result = await db.execute(select(RunModel).where(RunModel.id == run_id))
+async def _get_run_or_404(
+    run_id: str,
+    db: AsyncSession,
+    tenant_context: TenantContext | None = None,
+) -> RunModel:
+    stmt = select(RunModel).where(RunModel.id == run_id)
+    if tenant_context:
+        stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+    result = await db.execute(stmt)
     run = result.scalar_one_or_none()
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")

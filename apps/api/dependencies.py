@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
 
+from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.config import Settings, get_settings
 from libs.domain.db.base import get_session_factory
+from libs.domain.tenancy import TenantContext
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -28,3 +30,8 @@ def get_run_dispatcher() -> Callable[[str], None]:
     from apps.worker.tasks.step_tasks import enqueue_run_execution
 
     return enqueue_run_execution
+
+
+def get_tenant_context(request: Request) -> TenantContext | None:
+    """Get tenant context attached by security middleware."""
+    return getattr(request.state, "tenant_context", None)

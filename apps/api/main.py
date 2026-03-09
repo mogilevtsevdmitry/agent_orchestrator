@@ -3,13 +3,17 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from apps.api.middleware.security import APISecurityMiddleware
 from apps.api.routers import agents, approvals, filesystem, health, knowledge, permissions, providers, runs, workspaces
+from libs.domain.config import get_settings
 
 app = FastAPI(
     title="Agent Orchestrator",
     description="Platform for managing AI agent pipelines",
     version="0.1.0",
 )
+
+app.state.settings = get_settings()
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,6 +22,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(APISecurityMiddleware)
 
 app.include_router(health.router)
 app.include_router(agents.router)

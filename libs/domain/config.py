@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     litellm_api_base: str = ""
     litellm_api_key: str = ""
 
+    # API auth / tenancy
+    auth_enabled: bool = False
+    api_keys: str = ""
+    admin_api_keys: str = ""
+    default_tenant_id: str = "default"
+
     @field_validator("orchestrator_root_dir", mode="before")
     @classmethod
     def expand_root_dir(cls, v: str | Path) -> Path:
@@ -48,6 +54,14 @@ class Settings(BaseSettings):
         """Create all required directories if they don't exist."""
         for d in [self.agents_dir, self.artifacts_dir, self.logs_dir]:
             d.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def api_keys_set(self) -> set[str]:
+        return {k.strip() for k in self.api_keys.split(",") if k.strip()}
+
+    @property
+    def admin_api_keys_set(self) -> set[str]:
+        return {k.strip() for k in self.admin_api_keys.split(",") if k.strip()}
 
 
 def get_settings() -> Settings:

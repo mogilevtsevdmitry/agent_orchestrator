@@ -10,6 +10,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.api.main import app
+from libs.domain.config import Settings
 from libs.domain.db.models import (
     ArtifactModel,
     ApprovalModel,
@@ -82,6 +84,38 @@ class TestCreateRunOrchestration:
         assert first.status_code == 201
         assert second.status_code == 201
         assert first.json()["id"] == second.json()["id"]
+
+
+# ── Tenant isolation for runs ────────────────────────
+
+
+@pytest.mark.asyncio
+class TestRunTenantIsolation:
+
+    async def test_list_runs_filtered_by_tenant(self, api_client: AsyncClient, db_session: AsyncSession):
+        db_session.add(RunModel(id=str(uuid.uuid4()), user_task="Tenant A", status="created", workspace_id="tenant-a"))
+        db_session.add(RunModel(id=str(uuid.uuid4()), user_task="Tenant B", status="created", workspace_id="tenant-b"))
+        await db_session.commit()
+
+        _override_db(db_session)
+        original_settings = app.state.settings
+        app.state.settings = Settings(auth_enabled=True, api_keys="user-key", default_tenant_id="tenant-a")
+
+        try:
+            resp = await api_client.get(
+                "/api/v1/runs",
+                headers={
+                    "x-api-key": "user-key",
+                    "x-tenant-id": "tenant-a",
+                    "x-user-roles": "viewer",
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert len(data) == 1
+            assert data[0]["workspace_id"] == "tenant-a"
+        finally:
+            app.state.settings = original_settings
 
 
 # ── Retry endpoint ────────────────────────────────────

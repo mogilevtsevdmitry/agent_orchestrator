@@ -17,13 +17,13 @@ depends_on = None
 def upgrade() -> None:
     op.add_column("runs", sa.Column("idempotency_key", sa.String(length=128), nullable=True))
     op.create_index(
-        "ix_runs_idempotency_key",
+        "ix_runs_workspace_idempotency_key",
         "runs",
-        ["idempotency_key"],
+        ["workspace_id", "idempotency_key"],
         unique=True,
     )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_runs_idempotency_key", table_name="runs")
+    op.drop_index("ix_runs_workspace_idempotency_key", table_name="runs")
     op.drop_column("runs", "idempotency_key")
