@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.billing.budget import BudgetAlertLevel, BudgetGuard
 from libs.domain.db.models import (
@@ -13,6 +14,8 @@ from libs.domain.db.models import (
     ArtifactModel,
     EventModel,
     LedgerEventModel,
+    PipelineNodeExecutionModel,
+    PipelineTransitionHistoryModel,
     RunModel,
     StepModel,
 )
@@ -24,7 +27,11 @@ from libs.engine.state_machine import RunStateMachine, StepStateMachine
 from libs.observability.events import EventEmitter
 from libs.policies.engine import PolicyEngine, SpendLimitPolicy
 from libs.runtime.llm_models import LLMError
-from libs.runtime.llm_service import LLMService
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from libs.runtime.llm_service import LLMService
 
 
 class SequentialExecutor:
@@ -41,7 +48,7 @@ class SequentialExecutor:
         self.context_builder = context_builder or ContextBuilder()
 
     async def execute_run(self, run_id: str, agents: dict[str, AgentSchema]) -> None:
-        """Execute all steps of a run sequentially."""
+        """Execute all steps of a run."""
         emitter = EventEmitter()
 
         run = await self._get_run(run_id)
@@ -71,183 +78,29 @@ class SequentialExecutor:
                 budget_guard.record_cost(spent)
 
         try:
-            for step_model in steps:
-                step_status = StepStatus(step_model.status)
-                if step_status == StepStatus.COMPLETED:
-                    content = (step_model.output_data or {}).get("content")
-                    if isinstance(content, str) and content:
-                        prior_outputs.append(content)
-                    continue
-
-                if step_model.step_type == StepType.APPROVAL_GATE:
-                    gate_state = await self._handle_approval_gate(
-                        step_model=step_model,
-                        run=run,
-                        emitter=emitter,
-                        approval_service=approval_service,
-                    )
-                    if gate_state == "paused":
-                        break
-                    if gate_state == "failed":
-                        raise ExecutionError(step_model.error or "Approval gate failed")
-                    prior_outputs.append("Approval gate passed")
-                    continue
-
-                # Activate step
-                self._activate_step(step_model)
-                step_model.status = StepStatus.RUNNING
-                step_model.started_at = datetime.now(UTC)
-                await self.session.flush()
-
-                emitter.emit(EventType.STEP_STARTED, run_id=run_id, step_id=step_model.id)
-
-                # Resolve agent
-                agent = agents.get(step_model.agent_name)
-                if not agent:
-                    self._mark_step_failed(
-                        step_model=step_model,
-                        run_id=run_id,
-                        emitter=emitter,
-                        error=f"Agent '{step_model.agent_name}' not found",
-                    )
-                    raise ExecutionError(step_model.error or "Agent not found")
-
-                policy_engine = self._build_policy_engine(agent)
-
-                # Build context and call LLM
-                step_schema = StepSchema(
-                    id=step_model.id,
-                    run_id=run_id,
-                    agent_name=step_model.agent_name,
-                    instruction=step_model.instruction,
-                )
-                knowledge_context = await self._retrieve_knowledge_context(
+            if self._is_graph_pipeline(run):
+                await self._execute_graph_pipeline(
                     run=run,
-                    step_model=step_model,
-                    agent=agent,
+                    agents=agents,
+                    emitter=emitter,
+                    approval_service=approval_service,
+                    budget_guard=budget_guard,
                 )
-                messages = self.context_builder.build(
-                    agent,
-                    step_schema,
-                    prior_outputs,
-                    knowledge_snippets=knowledge_context["snippets"],
+            else:
+                await self._execute_linear_pipeline(
+                    run=run,
+                    steps=steps,
+                    agents=agents,
+                    emitter=emitter,
+                    approval_service=approval_service,
+                    budget_guard=budget_guard,
+                    prior_outputs=prior_outputs,
                 )
-                if knowledge_context["chunk_ids"]:
-                    step_model.input_data = {
-                        **(step_model.input_data or {}),
-                        "knowledge_chunk_ids": knowledge_context["chunk_ids"],
-                    }
-
-                try:
-                    response = await self.llm.complete(
-                        messages=messages,
-                        model=agent.model_profile.model_name,
-                        temperature=agent.model_profile.temperature,
-                        max_tokens=agent.model_profile.max_tokens,
-                    )
-                except LLMError as e:
-                    self._mark_step_failed(
-                        step_model=step_model,
-                        run_id=run_id,
-                        emitter=emitter,
-                        error=str(e),
-                    )
-                    raise ExecutionError(str(e)) from e
-
-                post_policy = policy_engine.post_check(
-                    {
-                        "tokens_out": response.usage.tokens_out,
-                        "cost": response.usage.cost,
-                    }
-                )
-                if not post_policy.allowed:
-                    self._mark_step_failed(
-                        step_model=step_model,
-                        run_id=run_id,
-                        emitter=emitter,
-                        error="; ".join(post_policy.violations),
-                    )
-                    raise ExecutionError(step_model.error or "Policy check failed")
-
-                # Record LLM usage
-                emitter.emit(
-                    EventType.LLM_INVOKED,
-                    run_id=run_id,
-                    step_id=step_model.id,
-                    payload={
-                        "model": response.model,
-                        "tokens_in": response.usage.tokens_in,
-                        "tokens_out": response.usage.tokens_out,
-                        "cost": response.usage.cost,
-                    },
-                )
-
-                # Save ledger event
-                ledger = LedgerEventModel(
-                    id=_uuid(),
-                    run_id=run_id,
-                    step_id=step_model.id,
-                    tokens_in=response.usage.tokens_in,
-                    tokens_out=response.usage.tokens_out,
-                    cost=response.usage.cost,
-                    provider=response.usage.provider,
-                    model=response.usage.model,
-                )
-                self.session.add(ledger)
-
-                # Save artifact
-                artifact = ArtifactModel(
-                    id=_uuid(),
-                    step_id=step_model.id,
-                    run_id=run_id,
-                    path=f"runs/{run_id}/steps/{step_model.id}/output.md",
-                    mime_type="text/markdown",
-                    size_bytes=len(response.content.encode()),
-                )
-                self.session.add(artifact)
-                emitter.emit(EventType.ARTIFACT_CREATED, run_id=run_id, step_id=step_model.id)
-
-                if budget_guard:
-                    budget_status = budget_guard.record_cost(response.usage.cost)
-                    if budget_status.alert_level == BudgetAlertLevel.WARNING:
-                        emitter.emit(
-                            EventType.BUDGET_WARNING,
-                            run_id=run_id,
-                            step_id=step_model.id,
-                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
-                        )
-                    elif budget_status.alert_level == BudgetAlertLevel.CRITICAL:
-                        emitter.emit(
-                            EventType.BUDGET_WARNING,
-                            run_id=run_id,
-                            step_id=step_model.id,
-                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
-                        )
-                    elif budget_status.alert_level == BudgetAlertLevel.EXCEEDED:
-                        emitter.emit(
-                            EventType.BUDGET_EXCEEDED,
-                            run_id=run_id,
-                            step_id=step_model.id,
-                            payload={"spent": budget_status.spent, "budget": budget_status.budget},
-                        )
-                        self._mark_step_failed(
-                            step_model=step_model,
-                            run_id=run_id,
-                            emitter=emitter,
-                            error="Run budget exceeded",
-                        )
-                        raise ExecutionError("Run budget exceeded")
-
-                # Complete step
-                step_model.status = StepStatus.COMPLETED
-                step_model.output_data = {"content": response.content}  # type: ignore[assignment]
-                step_model.completed_at = datetime.now(UTC)
-                emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
-
-                prior_outputs.append(response.content)
 
             # All steps completed
             if run.status == RunStatus.RUNNING:
+                if self._is_graph_pipeline(run):
+                    self._set_graph_runtime_current_node(run, None)
                 run.status = RunStatus.COMPLETED
                 run.finished_at = datetime.now(UTC)
                 emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
@@ -275,6 +128,282 @@ class SequentialExecutor:
         run.updated_at = datetime.now(UTC)
         await self.session.commit()
 
+    async def _execute_linear_pipeline(
+        self,
+        *,
+        run: RunModel,
+        steps: list[StepModel],
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+        approval_service: ApprovalService,
+        budget_guard: BudgetGuard | None,
+        prior_outputs: list[str],
+    ) -> None:
+        for step_model in steps:
+            step_status = StepStatus(step_model.status)
+            if step_status == StepStatus.COMPLETED:
+                content = (step_model.output_data or {}).get("content")
+                if isinstance(content, str) and content:
+                    prior_outputs.append(content)
+                continue
+
+            if step_model.step_type == StepType.APPROVAL_GATE:
+                gate_state = await self._handle_approval_gate(
+                    step_model=step_model,
+                    run=run,
+                    emitter=emitter,
+                    approval_service=approval_service,
+                )
+                if gate_state == "paused":
+                    break
+                if gate_state == "failed":
+                    raise ExecutionError(step_model.error or "Approval gate failed")
+                prior_outputs.append("Approval gate passed")
+                continue
+
+            content = await self._execute_agent_step(
+                run=run,
+                step_model=step_model,
+                agents=agents,
+                emitter=emitter,
+                prior_outputs=prior_outputs,
+                budget_guard=budget_guard,
+            )
+            prior_outputs.append(content)
+
+    async def _execute_graph_pipeline(
+        self,
+        *,
+        run: RunModel,
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+        approval_service: ApprovalService,
+        budget_guard: BudgetGuard | None,
+    ) -> None:
+        run_id = run.id
+        pipeline = run.pipeline if isinstance(run.pipeline, dict) else {}
+        nodes = pipeline.get("nodes", [])
+        edges = pipeline.get("edges", [])
+
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise ExecutionError("Invalid pipeline graph payload")
+
+        nodes_by_id = {
+            str(node.get("id")): node
+            for node in nodes
+            if isinstance(node, dict) and node.get("id")
+        }
+        edges_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for edge in edges:
+            if isinstance(edge, dict) and edge.get("source_node_id") and edge.get("target_node_id"):
+                source = str(edge["source_node_id"])
+                edges_by_source[source].append(edge)
+
+        for source_edges in edges_by_source.values():
+            source_edges.sort(key=lambda item: int(item.get("priority", 0) or 0))
+
+        prior_outputs = await self._get_completed_step_contents(run_id)
+        latest_node_execs = await self._get_latest_node_executions(run_id)
+        step_outputs = {
+            node_id: row.output_payload or {}
+            for node_id, row in latest_node_execs.items()
+            if row.status == StepStatus.COMPLETED
+        }
+        step_statuses = {node_id: row.status for node_id, row in latest_node_execs.items()}
+
+        current_node_id = self._get_graph_runtime_current_node(run)
+        if not current_node_id:
+            current_node_id = str(pipeline.get("start_node_id") or "")
+        if not current_node_id:
+            for node in nodes:
+                if isinstance(node, dict) and node.get("type") == "start":
+                    current_node_id = str(node.get("id", ""))
+                    break
+
+        if not current_node_id or current_node_id not in nodes_by_id:
+            raise ExecutionError("Graph pipeline has no valid start node")
+
+        order = await self._next_step_order(run_id)
+
+        while current_node_id and run.status == RunStatus.RUNNING:
+            self._set_graph_runtime_current_node(run, current_node_id)
+            node = nodes_by_id.get(current_node_id)
+            if not isinstance(node, dict):
+                raise ExecutionError(f"Pipeline node '{current_node_id}' not found")
+
+            node_type = str(node.get("type", "agent"))
+            node_name = str(node.get("name", node_type))
+            node_config = node.get("config_json") if isinstance(node.get("config_json"), dict) else {}
+            outgoing = edges_by_source.get(current_node_id, [])
+
+            if node_type == "start":
+                await self._record_node_execution(
+                    run_id=run_id,
+                    node_id=current_node_id,
+                    status=StepStatus.COMPLETED,
+                    input_payload={"node_type": node_type, "name": node_name},
+                    output_payload={"state": "started"},
+                    error_payload={},
+                )
+                edge = self._pick_transition(outgoing, ["on_success", "fallback"])
+                if not edge:
+                    raise ExecutionError(f"Start node '{current_node_id}' has no valid outgoing edge")
+                next_node_id = str(edge.get("target_node_id", ""))
+                await self._record_transition(
+                    run_id=run_id,
+                    edge=edge,
+                    from_node_id=current_node_id,
+                    to_node_id=next_node_id,
+                    reason="start",
+                )
+                current_node_id = next_node_id
+                continue
+
+            if node_type == "end":
+                await self._record_node_execution(
+                    run_id=run_id,
+                    node_id=current_node_id,
+                    status=StepStatus.COMPLETED,
+                    input_payload={"node_type": node_type, "name": node_name},
+                    output_payload={"state": "ended"},
+                    error_payload={},
+                )
+                self._set_graph_runtime_current_node(run, None)
+                break
+
+            step_model = StepModel(
+                id=_uuid(),
+                run_id=run_id,
+                agent_name=str(node_config.get("agent_name", "")),
+                instruction=str(node_config.get("instruction_template", run.user_task)),
+                order=order,
+                status=StepStatus.PENDING,
+                step_type=self._node_type_to_step_type(node_type),
+                input_data={"node_id": current_node_id, "node_type": node_type},
+            )
+            order += 1
+            self.session.add(step_model)
+            await self.session.flush()
+
+            transition_candidates = ["on_success", "fallback"]
+            transition_reason = "success"
+            node_status = StepStatus.COMPLETED
+            node_output: dict[str, Any] = {}
+            node_error: dict[str, Any] = {}
+
+            try:
+                if node_type == "agent":
+                    if not step_model.agent_name:
+                        raise ExecutionError(f"Node '{current_node_id}' has no configured agent")
+                    step_model.instruction = str(
+                        node_config.get("instruction_template", run.user_task)
+                    )
+                    content = await self._execute_agent_step(
+                        run=run,
+                        step_model=step_model,
+                        agents=agents,
+                        emitter=emitter,
+                        prior_outputs=prior_outputs,
+                        budget_guard=budget_guard,
+                    )
+                    prior_outputs.append(content)
+                    node_output = step_model.output_data or {"content": content}
+                    step_outputs[current_node_id] = node_output
+                    step_statuses[current_node_id] = StepStatus.COMPLETED
+
+                elif node_type == "condition":
+                    self._activate_step(step_model)
+                    step_model.status = StepStatus.RUNNING
+                    step_model.started_at = datetime.now(UTC)
+                    emitter.emit(EventType.STEP_STARTED, run_id=run_id, step_id=step_model.id)
+
+                    condition_result = self._evaluate_condition(
+                        node_config=node_config,
+                        run=run,
+                        step_outputs=step_outputs,
+                        step_statuses=step_statuses,
+                    )
+                    step_model.status = StepStatus.COMPLETED
+                    step_model.output_data = {"result": condition_result}  # type: ignore[assignment]
+                    step_model.completed_at = datetime.now(UTC)
+                    emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
+
+                    step_outputs[current_node_id] = step_model.output_data or {}
+                    step_statuses[current_node_id] = StepStatus.COMPLETED
+                    transition_candidates = [
+                        "on_condition_true" if condition_result else "on_condition_false",
+                        "fallback",
+                    ]
+                    transition_reason = "condition_true" if condition_result else "condition_false"
+                    node_output = {"result": condition_result}
+
+                elif node_type == "approval":
+                    gate_state = await self._handle_approval_gate(
+                        step_model=step_model,
+                        run=run,
+                        emitter=emitter,
+                        approval_service=approval_service,
+                    )
+                    if gate_state == "paused":
+                        node_status = StepStatus.PAUSED
+                        step_statuses[current_node_id] = StepStatus.PAUSED
+                        node_output = {"state": "paused"}
+                    elif gate_state == "approved":
+                        transition_candidates = ["on_approved", "fallback"]
+                        transition_reason = "approved"
+                        step_statuses[current_node_id] = StepStatus.COMPLETED
+                        node_output = {"state": "approved"}
+                    else:
+                        node_status = StepStatus.FAILED
+                        transition_candidates = ["on_rejected", "on_failure", "fallback"]
+                        transition_reason = "rejected"
+                        step_statuses[current_node_id] = StepStatus.FAILED
+                        node_error = {"error": step_model.error or "approval_rejected"}
+
+                else:
+                    raise ExecutionError(f"Unsupported pipeline node type '{node_type}'")
+
+            except ExecutionError as exc:
+                if node_type == "agent":
+                    node_status = StepStatus.FAILED
+                    transition_candidates = ["on_failure", "fallback"]
+                    transition_reason = "failure"
+                    node_error = {"error": str(exc)}
+                    step_statuses[current_node_id] = StepStatus.FAILED
+                else:
+                    raise
+
+            await self._record_node_execution(
+                run_id=run_id,
+                node_id=current_node_id,
+                status=node_status,
+                agent_id=step_model.agent_id,
+                input_payload=step_model.input_data or {},
+                output_payload=node_output,
+                error_payload=node_error,
+            )
+
+            if node_status == StepStatus.PAUSED:
+                break
+
+            edge = self._pick_transition(outgoing, transition_candidates)
+            if not edge:
+                if node_status == StepStatus.FAILED:
+                    raise ExecutionError(step_model.error or "Pipeline step failed without failure transition")
+                raise ExecutionError(
+                    f"Node '{current_node_id}' has no valid outgoing transition for state '{transition_reason}'"
+                )
+
+            next_node_id = str(edge.get("target_node_id", ""))
+            await self._record_transition(
+                run_id=run_id,
+                edge=edge,
+                from_node_id=current_node_id,
+                to_node_id=next_node_id,
+                reason=transition_reason,
+            )
+            current_node_id = next_node_id
+
     async def _get_run(self, run_id: str) -> RunModel | None:
         result = await self.session.execute(select(RunModel).where(RunModel.id == run_id))
         return result.scalar_one_or_none()
@@ -291,16 +420,365 @@ class SequentialExecutor:
         )
         return float(sum((event.cost or 0.0) for event in result.scalars().all()))
 
+    def _is_graph_pipeline(self, run: RunModel) -> bool:
+        pipeline = run.pipeline
+        if not isinstance(pipeline, dict):
+            return False
+        if pipeline.get("version") != "graph_v1":
+            return False
+        return isinstance(pipeline.get("nodes"), list) and isinstance(pipeline.get("edges"), list)
+
+    async def _execute_agent_step(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+        prior_outputs: list[str],
+        budget_guard: BudgetGuard | None,
+    ) -> str:
+        run_id = run.id
+        self._activate_step(step_model)
+        step_model.status = StepStatus.RUNNING
+        step_model.started_at = datetime.now(UTC)
+        await self.session.flush()
+        emitter.emit(EventType.STEP_STARTED, run_id=run_id, step_id=step_model.id)
+
+        agent = agents.get(step_model.agent_name)
+        if not agent:
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error=f"Agent '{step_model.agent_name}' not found",
+            )
+            raise ExecutionError(step_model.error or "Agent not found")
+        step_model.agent_id = agent.id
+
+        policy_engine = self._build_policy_engine(agent)
+        step_schema = StepSchema(
+            id=step_model.id,
+            run_id=run_id,
+            agent_name=step_model.agent_name,
+            instruction=step_model.instruction,
+        )
+        knowledge_context = await self._retrieve_knowledge_context(
+            run=run,
+            step_model=step_model,
+            agent=agent,
+        )
+        messages = self.context_builder.build(
+            agent,
+            step_schema,
+            prior_outputs,
+            knowledge_snippets=knowledge_context["snippets"],
+        )
+        if knowledge_context["chunk_ids"]:
+            step_model.input_data = {
+                **(step_model.input_data or {}),
+                "knowledge_chunk_ids": knowledge_context["chunk_ids"],
+            }
+
+        try:
+            response = await self.llm.complete(
+                messages=messages,
+                model=agent.model_profile.model_name,
+                temperature=agent.model_profile.temperature,
+                max_tokens=agent.model_profile.max_tokens,
+            )
+        except LLMError as exc:
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error=str(exc),
+            )
+            raise ExecutionError(str(exc)) from exc
+
+        post_policy = policy_engine.post_check(
+            {
+                "tokens_out": response.usage.tokens_out,
+                "cost": response.usage.cost,
+            }
+        )
+        if not post_policy.allowed:
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error="; ".join(post_policy.violations),
+            )
+            raise ExecutionError(step_model.error or "Policy check failed")
+
+        emitter.emit(
+            EventType.LLM_INVOKED,
+            run_id=run_id,
+            step_id=step_model.id,
+            payload={
+                "model": response.model,
+                "tokens_in": response.usage.tokens_in,
+                "tokens_out": response.usage.tokens_out,
+                "cost": response.usage.cost,
+            },
+        )
+
+        self.session.add(
+            LedgerEventModel(
+                id=_uuid(),
+                run_id=run_id,
+                step_id=step_model.id,
+                tokens_in=response.usage.tokens_in,
+                tokens_out=response.usage.tokens_out,
+                cost=response.usage.cost,
+                provider=response.usage.provider,
+                model=response.usage.model,
+            )
+        )
+
+        self.session.add(
+            ArtifactModel(
+                id=_uuid(),
+                step_id=step_model.id,
+                run_id=run_id,
+                path=f"runs/{run_id}/steps/{step_model.id}/output.md",
+                mime_type="text/markdown",
+                size_bytes=len(response.content.encode()),
+            )
+        )
+        emitter.emit(EventType.ARTIFACT_CREATED, run_id=run_id, step_id=step_model.id)
+
+        if budget_guard:
+            budget_status = budget_guard.record_cost(response.usage.cost)
+            if budget_status.alert_level in (BudgetAlertLevel.WARNING, BudgetAlertLevel.CRITICAL):
+                emitter.emit(
+                    EventType.BUDGET_WARNING,
+                    run_id=run_id,
+                    step_id=step_model.id,
+                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                )
+            elif budget_status.alert_level == BudgetAlertLevel.EXCEEDED:
+                emitter.emit(
+                    EventType.BUDGET_EXCEEDED,
+                    run_id=run_id,
+                    step_id=step_model.id,
+                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                )
+                self._mark_step_failed(
+                    step_model=step_model,
+                    run_id=run_id,
+                    emitter=emitter,
+                    error="Run budget exceeded",
+                )
+                raise ExecutionError("Run budget exceeded")
+
+        step_model.status = StepStatus.COMPLETED
+        step_model.output_data = {"content": response.content}  # type: ignore[assignment]
+        step_model.completed_at = datetime.now(UTC)
+        emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
+        return response.content
+
+    async def _get_completed_step_contents(self, run_id: str) -> list[str]:
+        result = await self.session.execute(
+            select(StepModel)
+            .where(
+                StepModel.run_id == run_id,
+                StepModel.status == StepStatus.COMPLETED,
+            )
+            .order_by(StepModel.order.asc())
+        )
+        contents: list[str] = []
+        for step in result.scalars().all():
+            content = (step.output_data or {}).get("content")
+            if isinstance(content, str) and content:
+                contents.append(content)
+        return contents
+
+    async def _get_latest_node_executions(
+        self,
+        run_id: str,
+    ) -> dict[str, PipelineNodeExecutionModel]:
+        result = await self.session.execute(
+            select(PipelineNodeExecutionModel)
+            .where(PipelineNodeExecutionModel.pipeline_run_id == run_id)
+            .order_by(PipelineNodeExecutionModel.created_at.desc())
+        )
+        latest: dict[str, PipelineNodeExecutionModel] = {}
+        for row in result.scalars().all():
+            if row.node_id not in latest:
+                latest[row.node_id] = row
+        return latest
+
+    async def _next_step_order(self, run_id: str) -> int:
+        result = await self.session.execute(
+            select(StepModel).where(StepModel.run_id == run_id).order_by(StepModel.order.desc())
+        )
+        latest = result.scalars().first()
+        if not latest:
+            return 0
+        return int(latest.order) + 1
+
+    async def _record_node_execution(
+        self,
+        *,
+        run_id: str,
+        node_id: str,
+        status: str,
+        input_payload: dict[str, Any],
+        output_payload: dict[str, Any],
+        error_payload: dict[str, Any],
+        agent_id: str | None = None,
+    ) -> None:
+        now = datetime.now(UTC)
+        row = PipelineNodeExecutionModel(
+            id=_uuid(),
+            pipeline_run_id=run_id,
+            node_id=node_id,
+            agent_id=agent_id,
+            status=status,
+            started_at=now,
+            finished_at=now if status != StepStatus.PAUSED else None,
+            input_payload=input_payload,
+            output_payload=output_payload,
+            error_payload=error_payload,
+        )
+        self.session.add(row)
+        await self.session.flush()
+
+    async def _record_transition(
+        self,
+        *,
+        run_id: str,
+        edge: dict[str, Any],
+        from_node_id: str,
+        to_node_id: str,
+        reason: str,
+    ) -> None:
+        row = PipelineTransitionHistoryModel(
+            id=_uuid(),
+            pipeline_run_id=run_id,
+            edge_id=str(edge.get("id")) if edge.get("id") else None,
+            from_node_id=from_node_id,
+            to_node_id=to_node_id,
+            reason=reason,
+        )
+        self.session.add(row)
+        await self.session.flush()
+
+    def _pick_transition(
+        self,
+        edges: list[dict[str, Any]],
+        preferred: list[str],
+    ) -> dict[str, Any] | None:
+        for transition in preferred:
+            matching = [
+                edge
+                for edge in edges
+                if str(edge.get("transition_type", "")) == transition
+            ]
+            if matching:
+                return sorted(matching, key=lambda item: int(item.get("priority", 0) or 0))[0]
+        return None
+
+    def _node_type_to_step_type(self, node_type: str) -> StepType:
+        mapping = {
+            "agent": StepType.AGENT_STEP,
+            "approval": StepType.APPROVAL_GATE,
+            "condition": StepType.CONDITION,
+            "end": StepType.TERMINAL,
+        }
+        return mapping.get(node_type, StepType.AGENT_STEP)
+
+    def _evaluate_condition(
+        self,
+        *,
+        node_config: dict[str, Any],
+        run: RunModel,
+        step_outputs: dict[str, dict[str, Any]],
+        step_statuses: dict[str, str],
+    ) -> bool:
+        field = str(node_config.get("field", "")).strip()
+        operator = str(node_config.get("operator", "==")).strip()
+        expected = node_config.get("value")
+
+        context: dict[str, Any] = {
+            "run": {
+                "status": str(run.status),
+                "retry_count": int(run.retry_count or 0),
+            },
+            "steps": {
+                "outputs": step_outputs,
+                "statuses": step_statuses,
+            },
+        }
+        actual = self._resolve_condition_field(context, field)
+        return self._compare_condition(actual, operator, expected)
+
+    def _resolve_condition_field(self, context: dict[str, Any], field: str) -> Any:
+        if not field:
+            return None
+        current: Any = context
+        for part in field.split("."):
+            if isinstance(current, dict) and part in current:
+                current = current[part]
+                continue
+            return None
+        return current
+
+    def _compare_condition(self, actual: Any, operator: str, expected: Any) -> bool:
+        if operator == "exists":
+            return actual is not None
+        if operator == "not_exists":
+            return actual is None
+
+        if operator in {">", ">=", "<", "<="}:
+            try:
+                left = float(actual)
+                right = float(expected)
+            except (TypeError, ValueError):
+                return False
+            if operator == ">":
+                return left > right
+            if operator == ">=":
+                return left >= right
+            if operator == "<":
+                return left < right
+            return left <= right
+
+        if operator == "contains":
+            if isinstance(actual, str):
+                return str(expected) in actual
+            if isinstance(actual, list):
+                return expected in actual
+            return False
+
+        if operator == "!=":
+            return actual != expected
+
+        return actual == expected
+
+    def _get_graph_runtime_current_node(self, run: RunModel) -> str | None:
+        if not isinstance(run.config, dict):
+            return None
+        runtime = run.config.get("__graph_runtime__")
+        if not isinstance(runtime, dict):
+            return None
+        node_id = runtime.get("current_node_id")
+        return str(node_id) if node_id else None
+
+    def _set_graph_runtime_current_node(self, run: RunModel, node_id: str | None) -> None:
+        config = dict(run.config or {})
+        runtime = config.get("__graph_runtime__")
+        runtime_payload: dict[str, Any] = dict(runtime) if isinstance(runtime, dict) else {}
+        runtime_payload["current_node_id"] = node_id
+        config["__graph_runtime__"] = runtime_payload
+        run.config = config  # type: ignore[assignment]
+
     def _activate_step(self, step_model: StepModel) -> None:
         status = StepStatus(step_model.status)
-        if status == StepStatus.PENDING:
+        if status in (StepStatus.PENDING, StepStatus.FAILED):
             StepStateMachine.validate_transition(status, StepStatus.READY)
             step_model.status = StepStatus.READY
-            status = StepStatus.READY
-        elif status == StepStatus.FAILED:
-            StepStateMachine.validate_transition(status, StepStatus.READY)
-            step_model.status = StepStatus.READY
-            status = StepStatus.READY
 
         StepStateMachine.validate_transition(StepStatus(step_model.status), StepStatus.RUNNING)
 

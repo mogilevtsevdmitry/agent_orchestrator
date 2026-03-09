@@ -1,4 +1,5 @@
 """API response schemas."""
+# ruff: noqa: TC003
 
 from __future__ import annotations
 
@@ -143,6 +144,73 @@ class UsageResponse(BaseModel):
     total_tokens_out: int
     total_cost: float
     steps: list[dict[str, Any]]
+
+
+class PipelineValidationResponse(BaseModel):
+    valid: bool
+    errors: list[str] = []
+    warnings: list[str] = []
+
+
+class PipelineNodeResponse(BaseModel):
+    id: str
+    type: str
+    name: str = ""
+    position_x: float = 0.0
+    position_y: float = 0.0
+    config_json: dict[str, Any] = {}
+
+
+class PipelineEdgeResponse(BaseModel):
+    id: str
+    source_node_id: str
+    target_node_id: str
+    transition_type: str
+    condition_expression: str | None = None
+    label: str = ""
+    priority: int = 0
+
+
+class PipelineDefinitionResponse(BaseModel):
+    id: str
+    workspace_id: str | None = None
+    name: str
+    description: str = ""
+    version: int = 1
+    status: str = "draft"
+    is_template: bool = False
+    created_by: str = "system"
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    nodes: list[PipelineNodeResponse] = []
+    edges: list[PipelineEdgeResponse] = []
+    validation: PipelineValidationResponse
+
+
+class PipelineNodeExecutionResponse(BaseModel):
+    id: str
+    pipeline_run_id: str
+    node_id: str
+    agent_id: str | None = None
+    status: str
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    input_payload: dict[str, Any] = {}
+    output_payload: dict[str, Any] = {}
+    error_payload: dict[str, Any] = {}
+    retry_count: int = 0
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PipelineTransitionResponse(BaseModel):
+    id: str
+    pipeline_run_id: str
+    edge_id: str | None = None
+    from_node_id: str
+    to_node_id: str
+    reason: str = ""
+    created_at: datetime | None = None
 
 
 class HealthResponse(BaseModel):

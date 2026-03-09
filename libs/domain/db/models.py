@@ -143,6 +143,57 @@ class AgentModel(Base):
     __table_args__ = (Index("ix_agents_name_version", "name", "version", unique=True),)
 
 
+class PipelineDefinitionModel(Base):
+    __tablename__ = "pipeline_definitions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)
+    is_template: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_by: Mapped[str] = mapped_column(String(255), default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        Index("ix_pipeline_definitions_workspace_name", "workspace_id", "name"),
+    )
+
+
+class PipelineNodeModel(Base):
+    __tablename__ = "pipeline_nodes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pipeline_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    type: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    position_x: Mapped[float] = mapped_column(Float, default=0.0)
+    position_y: Mapped[float] = mapped_column(Float, default=0.0)
+    config_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+class PipelineEdgeModel(Base):
+    __tablename__ = "pipeline_edges"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pipeline_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    source_node_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    target_node_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    transition_type: Mapped[str] = mapped_column(String(40), default="on_success")
+    condition_expression: Mapped[str | None] = mapped_column(Text, nullable=True)
+    label: Mapped[str] = mapped_column(String(255), default="")
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        Index("ix_pipeline_edges_source_transition", "pipeline_id", "source_node_id", "transition_type"),
+    )
+
+
 class RunModel(Base):
     __tablename__ = "runs"
     __table_args__ = (
@@ -170,6 +221,40 @@ class RunModel(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class PipelineNodeExecutionModel(Base):
+    __tablename__ = "pipeline_node_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pipeline_run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    node_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    input_payload: Mapped[dict] = mapped_column(JSONB, default=dict)
+    output_payload: Mapped[dict] = mapped_column(JSONB, default=dict)
+    error_payload: Mapped[dict] = mapped_column(JSONB, default=dict)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        Index("ix_pipeline_node_executions_run_node", "pipeline_run_id", "node_id"),
+    )
+
+
+class PipelineTransitionHistoryModel(Base):
+    __tablename__ = "pipeline_transition_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pipeline_run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    edge_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    from_node_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    to_node_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
 class StepModel(Base):

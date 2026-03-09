@@ -4,7 +4,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from apps.api.middleware.security import APISecurityMiddleware
-from apps.api.routers import agents, approvals, filesystem, health, knowledge, permissions, providers, runs, workspaces
+from apps.api.routers import (
+    agents,
+    approvals,
+    filesystem,
+    health,
+    knowledge,
+    permissions,
+    pipelines,
+    providers,
+    runs,
+    workspaces,
+)
 from libs.domain.config import get_settings
 
 app = FastAPI(
@@ -33,3 +44,6 @@ app.include_router(providers.router)
 app.include_router(permissions.router)
 app.include_router(knowledge.router)
 app.include_router(filesystem.router)
+app.include_router(pipelines.router)
+app.include_router(pipelines.templates_router)
+app.include_router(pipelines.pipeline_runs_router)

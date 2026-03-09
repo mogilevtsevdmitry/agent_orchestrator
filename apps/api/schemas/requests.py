@@ -22,6 +22,59 @@ class ApprovalDecision(BaseModel):
     comment: str = ""
 
 
+# ── Pipeline ────────────────────────────────────────
+
+
+class PipelineNodeInput(BaseModel):
+    id: str = Field(min_length=1, description="Node ID")
+    type: str = Field(min_length=1, description="Node type")
+    name: str = Field("", description="Display name")
+    position_x: float = Field(0.0, description="Canvas X position")
+    position_y: float = Field(0.0, description="Canvas Y position")
+    config_json: dict = Field(default_factory=dict, description="Node configuration")
+
+
+class PipelineEdgeInput(BaseModel):
+    id: str = Field(min_length=1, description="Edge ID")
+    source_node_id: str = Field(min_length=1, description="Source node ID")
+    target_node_id: str = Field(min_length=1, description="Target node ID")
+    transition_type: str = Field("on_success", description="Transition type")
+    condition_expression: str | None = Field(None, description="Optional expression")
+    label: str = Field("", description="Edge label")
+    priority: int = Field(0, description="Transition priority")
+
+
+class CreatePipelineRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255, description="Pipeline name")
+    description: str = Field("", description="Pipeline description")
+    workspace_id: str | None = Field(None, description="Workspace ID")
+    status: str = Field("draft", description="Pipeline lifecycle status")
+    is_template: bool = Field(False, description="Template flag")
+    created_by: str = Field("user", description="Creator")
+    nodes: list[PipelineNodeInput] = Field(default_factory=list, description="Pipeline nodes")
+    edges: list[PipelineEdgeInput] = Field(default_factory=list, description="Pipeline edges")
+
+
+class UpdatePipelineRequest(BaseModel):
+    name: str | None = Field(None, max_length=255, description="Pipeline name")
+    description: str | None = Field(None, description="Pipeline description")
+    status: str | None = Field(None, description="Pipeline lifecycle status")
+    is_template: bool | None = Field(None, description="Template flag")
+    nodes: list[PipelineNodeInput] | None = Field(None, description="Pipeline nodes")
+    edges: list[PipelineEdgeInput] | None = Field(None, description="Pipeline edges")
+
+
+class RunPipelineRequest(BaseModel):
+    user_task: str = Field(min_length=1, description="Task description for run context")
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        description="Idempotency key for safe run creation",
+    )
+    config: dict | None = Field(None, description="Run configuration overrides")
+
+
 # ── Workspace ────────────────────────────────────────
 
 

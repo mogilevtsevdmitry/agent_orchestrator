@@ -208,6 +208,99 @@ export interface CreateRunRequest {
   config?: Record<string, unknown>;
 }
 
+export interface PipelineNodeInput {
+  id: string;
+  type: string;
+  name?: string;
+  position_x?: number;
+  position_y?: number;
+  config_json?: Record<string, unknown>;
+}
+
+export interface PipelineEdgeInput {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  transition_type: string;
+  condition_expression?: string | null;
+  label?: string;
+  priority?: number;
+}
+
+export interface PipelineValidationResponse {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface PipelineDefinitionResponse {
+  id: string;
+  workspace_id: string | null;
+  name: string;
+  description: string;
+  version: number;
+  status: string;
+  is_template: boolean;
+  created_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+  nodes: PipelineNodeInput[];
+  edges: PipelineEdgeInput[];
+  validation: PipelineValidationResponse;
+}
+
+export interface CreatePipelineRequest {
+  name: string;
+  description?: string;
+  workspace_id?: string;
+  status?: string;
+  is_template?: boolean;
+  created_by?: string;
+  nodes: PipelineNodeInput[];
+  edges: PipelineEdgeInput[];
+}
+
+export interface UpdatePipelineRequest {
+  name?: string;
+  description?: string;
+  status?: string;
+  is_template?: boolean;
+  nodes?: PipelineNodeInput[];
+  edges?: PipelineEdgeInput[];
+}
+
+export interface RunPipelineRequest {
+  user_task: string;
+  idempotency_key?: string;
+  config?: Record<string, unknown>;
+}
+
+export interface PipelineNodeExecutionResponse {
+  id: string;
+  pipeline_run_id: string;
+  node_id: string;
+  agent_id: string | null;
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+  input_payload: Record<string, unknown>;
+  output_payload: Record<string, unknown>;
+  error_payload: Record<string, unknown>;
+  retry_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PipelineTransitionResponse {
+  id: string;
+  pipeline_run_id: string;
+  edge_id: string | null;
+  from_node_id: string;
+  to_node_id: string;
+  reason: string;
+  created_at: string | null;
+}
+
 export interface ApprovalDecision {
   reviewer: string;
   comment: string;
@@ -678,6 +771,60 @@ export const api = {
   getRunUsage: (id: string) => request<UsageResponse>(`/api/v1/runs/${id}/usage`),
   retryRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/retry`, { method: "POST" }),
   replanRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/replan`, { method: "POST" }),
+
+  listPipelines: (workspaceId?: string) =>
+    request<PipelineDefinitionResponse[]>(`/api/v1/pipelines${buildQuery({ workspace_id: workspaceId })}`),
+  createPipeline: (data: CreatePipelineRequest) =>
+    request<PipelineDefinitionResponse>("/api/v1/pipelines", { method: "POST", body: JSON.stringify(data) }),
+  getPipeline: (id: string) =>
+    request<PipelineDefinitionResponse>(`/api/v1/pipelines/${encodeURIComponent(id)}`),
+  updatePipeline: (id: string, data: UpdatePipelineRequest) =>
+    request<PipelineDefinitionResponse>(`/api/v1/pipelines/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+  validatePipeline: (id: string) =>
+    request<PipelineValidationResponse>(`/api/v1/pipelines/${encodeURIComponent(id)}/validate`, { method: "POST" }),
+  runPipeline: (id: string, data: RunPipelineRequest) =>
+    request<RunResponse>(`/api/v1/pipelines/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  duplicatePipeline: (id: string) =>
+    request<PipelineDefinitionResponse>(`/api/v1/pipelines/${encodeURIComponent(id)}/duplicate`, { method: "POST" }),
+
+  listPipelineTemplates: (workspaceId?: string) =>
+    request<PipelineDefinitionResponse[]>(
+      `/api/v1/pipeline-templates${buildQuery({ workspace_id: workspaceId })}`
+    ),
+  createPipelineTemplate: (data: CreatePipelineRequest) =>
+    request<PipelineDefinitionResponse>("/api/v1/pipeline-templates", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  usePipelineTemplate: (templateId: string) =>
+    request<PipelineDefinitionResponse>(`/api/v1/pipeline-templates/${encodeURIComponent(templateId)}/use`, {
+      method: "POST",
+    }),
+
+  getPipelineRun: (runId: string) =>
+    request<RunResponse>(`/api/v1/pipeline-runs/${encodeURIComponent(runId)}`),
+  getPipelineRunNodes: (runId: string) =>
+    request<PipelineNodeExecutionResponse[]>(
+      `/api/v1/pipeline-runs/${encodeURIComponent(runId)}/nodes`
+    ),
+  getPipelineRunTransitions: (runId: string) =>
+    request<PipelineTransitionResponse[]>(
+      `/api/v1/pipeline-runs/${encodeURIComponent(runId)}/transitions`
+    ),
+  resumePipelineRun: (runId: string) =>
+    request<{ status: string }>(`/api/v1/pipeline-runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+    }),
+  cancelPipelineRun: (runId: string) =>
+    request<{ status: string }>(`/api/v1/pipeline-runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+    }),
 
   listApprovals: (status?: string) =>
     request<ApprovalResponse[]>(`/api/v1/approvals${buildQuery({ status })}`),
