@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
@@ -235,6 +236,42 @@ class TestIngestionJobs:
         resp = await api_client.get(f"/api/v1/knowledge/jobs/{uuid.uuid4()}")
         assert resp.status_code == 404
 
+    async def test_run_job_indexes_local_directory(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+    ):
+        docs_dir = tmp_path / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / "architecture.md").write_text(
+            "Agent orchestrator architecture includes scheduler and worker.",
+            encoding="utf-8",
+        )
+
+        src = await _seed_source(
+            db_session,
+            type="local_directory",
+            root_path=str(docs_dir),
+            status="valid",
+        )
+        _override_db(db_session)
+
+        create_job = await api_client.post(f"/api/v1/knowledge/sources/{src.id}/index?job_type=full_index")
+        assert create_job.status_code == 201
+        job_id = create_job.json()["id"]
+
+        run_job = await api_client.post(f"/api/v1/knowledge/jobs/{job_id}/run")
+        assert run_job.status_code == 200
+        data = run_job.json()
+        assert data["status"] in ("completed", "partial_failure")
+        assert data["documents_processed"] >= 1
+        assert data["chunks_created"] >= 1
+
+        docs = await api_client.get(f"/api/v1/knowledge/sources/{src.id}/documents")
+        assert docs.status_code == 200
+        assert len(docs.json()) >= 1
+
 
 # ── Retrieval Profiles ────────────────────────────────
 
@@ -337,3 +374,55 @@ class TestRetrievalLogs:
         _override_db(db_session)
         resp = await api_client.get(f"/api/v1/knowledge/retrieval-logs/{uuid.uuid4()}")
         assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+class TestRetrievalRuntime:
+
+    async def test_retrieve_returns_ranked_chunks(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+    ):
+        docs_dir = tmp_path / "retrieval_docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / "system.md").write_text(
+            "The orchestrator uses a scheduler, worker, and API layer.",
+            encoding="utf-8",
+        )
+        (docs_dir / "notes.md").write_text(
+            "Unrelated note about gardening and plants.",
+            encoding="utf-8",
+        )
+
+        src = await _seed_source(
+            db_session,
+            type="local_directory",
+            root_path=str(docs_dir),
+            status="valid",
+        )
+        _override_db(db_session)
+
+        trigger = await api_client.post(
+            f"/api/v1/knowledge/sources/{src.id}/index?job_type=full_index&run_now=true"
+        )
+        assert trigger.status_code == 201
+        assert trigger.json()["documents_processed"] >= 1
+
+        retrieve = await api_client.post(
+            "/api/v1/knowledge/retrieve",
+            json={
+                "query_text": "scheduler worker api",
+                "top_k": 3,
+                "source_ids": [src.id],
+            },
+        )
+        assert retrieve.status_code == 200
+        data = retrieve.json()
+        assert data["selected_count"] >= 1
+        assert any("scheduler" in chunk["content"].lower() for chunk in data["chunks"])
+
+        logs = await api_client.get("/api/v1/knowledge/retrieval-logs")
+        assert logs.status_code == 200
+        assert len(logs.json()) >= 1

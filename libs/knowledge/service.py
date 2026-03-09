@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import re
+import time
 import uuid
+from datetime import UTC, datetime
+from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import (
@@ -231,3 +236,340 @@ class KnowledgeService:
     async def get_retrieval_log(self, log_id: str) -> RetrievalLogModel | None:
         """Get a retrieval log by ID."""
         return await self._db.get(RetrievalLogModel, log_id)
+
+    # ── Ingestion Runtime ────────────────────────────────────────────────────
+
+    async def run_ingestion_job(self, job_id: str) -> IngestionJobModel | None:
+        """Execute ingestion job end-to-end for local file/directory sources."""
+        job = await self.get_ingestion_job(job_id)
+        if not job:
+            return None
+
+        source = await self.get_source(job.source_id)
+        if not source:
+            job.status = "failed"
+            job.error_summary = "Knowledge source not found"
+            job.finished_at = datetime.now(UTC)
+            await self._db.commit()
+            await self._db.refresh(job)
+            return job
+
+        job.status = "running"
+        job.started_at = datetime.now(UTC)
+        job.error_summary = None
+        await self._db.flush()
+
+        discovered = 0
+        processed = 0
+        failed = 0
+        chunks_created = 0
+
+        try:
+            files = self._iter_source_files(source)
+            for path in files:
+                discovered += 1
+                try:
+                    text = self._read_text(path)
+                    if not text.strip():
+                        continue
+
+                    document = await self._upsert_document(source, path, text)
+                    chunk_count = await self._replace_chunks(source, document, text)
+                    processed += 1
+                    chunks_created += chunk_count
+                except Exception:
+                    failed += 1
+
+            job.documents_discovered = discovered
+            job.documents_processed = processed
+            job.documents_failed = failed
+            job.chunks_created = chunks_created
+            job.status = "completed" if failed == 0 else "partial_failure"
+            job.finished_at = datetime.now(UTC)
+
+            source.last_scanned_at = datetime.now(UTC)
+            source.last_indexed_at = datetime.now(UTC)
+            source.status = "indexed" if failed == 0 else "error"
+            source.last_error = None if failed == 0 else f"Failed to process {failed} files"
+            source.documents_count = await self._count_documents(source.id)
+            source.chunks_count = await self._count_chunks(source.id)
+
+            await self._db.commit()
+            await self._db.refresh(job)
+            return job
+        except Exception as exc:
+            job.status = "failed"
+            job.error_summary = str(exc)
+            job.finished_at = datetime.now(UTC)
+            source.status = "error"
+            source.last_error = str(exc)
+            await self._db.commit()
+            await self._db.refresh(job)
+            return job
+
+    # ── Retrieval Runtime ────────────────────────────────────────────────────
+
+    async def retrieve(
+        self,
+        *,
+        query_text: str,
+        workspace_id: str | None = None,
+        run_id: str | None = None,
+        step_id: str | None = None,
+        agent_id: str | None = None,
+        top_k: int = 5,
+        source_ids: list[str] | None = None,
+        autocommit: bool = True,
+    ) -> dict:
+        """Retrieve top chunks using keyword scoring and write retrieval log."""
+        started = time.perf_counter()
+        top_k = max(1, min(int(top_k), 50))
+        source_ids = source_ids or []
+        tokens = _tokenize(query_text)
+
+        stmt = select(KnowledgeChunkModel)
+        if workspace_id is not None:
+            stmt = stmt.where(KnowledgeChunkModel.workspace_id == workspace_id)
+        if source_ids:
+            stmt = stmt.where(KnowledgeChunkModel.source_id.in_(source_ids))
+
+        chunks = list((await self._db.execute(stmt)).scalars().all())
+
+        scored: list[tuple[int, KnowledgeChunkModel]] = []
+        for chunk in chunks:
+            content = (chunk.content or "").lower()
+            score = sum(content.count(token) for token in tokens)
+            if score > 0:
+                scored.append((score, chunk))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        selected = [chunk for _, chunk in scored[:top_k]]
+        matched_ids = [chunk.id for _, chunk in scored]
+        selected_ids = [chunk.id for chunk in selected]
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        estimated_context_tokens = sum(chunk.token_count or 0 for chunk in selected)
+
+        log = RetrievalLogModel(
+            id=str(uuid.uuid4()),
+            workspace_id=workspace_id,
+            run_id=run_id,
+            step_id=step_id,
+            agent_id=agent_id,
+            query_text=query_text,
+            matched_chunk_ids_json=matched_ids,
+            selected_chunk_ids_json=selected_ids,
+            total_candidates=len(matched_ids),
+            selected_count=len(selected_ids),
+            latency_ms=latency_ms,
+            estimated_context_tokens=estimated_context_tokens,
+            truncated=False,
+        )
+        self._db.add(log)
+        await self._db.flush()
+        if autocommit:
+            await self._db.commit()
+
+        return {
+            "log_id": log.id,
+            "query_text": query_text,
+            "latency_ms": latency_ms,
+            "selected_count": len(selected),
+            "chunks": [
+                {
+                    "id": chunk.id,
+                    "document_id": chunk.document_id,
+                    "source_id": chunk.source_id,
+                    "content": chunk.content,
+                    "token_count": chunk.token_count,
+                    "char_count": chunk.char_count,
+                    "score": next(score for score, c in scored if c.id == chunk.id),
+                }
+                for chunk in selected
+            ],
+        }
+
+    # ── Internal Helpers ─────────────────────────────────────────────────────
+
+    def _iter_source_files(self, source: KnowledgeSourceModel) -> list[Path]:
+        if source.type == "local_file":
+            candidates = [Path(source.source_uri or source.root_path).expanduser().resolve()]
+        else:
+            root = Path(source.root_path or source.source_uri).expanduser().resolve()
+            if not root.exists() or not root.is_dir():
+                return []
+            candidates = [p for p in root.rglob("*") if p.is_file()]
+
+        include = list(source.include_patterns or [])
+        exclude = list(source.exclude_patterns or [])
+        allowlist = set(_normalize_extension(ext) for ext in (source.file_type_allowlist or []))
+        max_size = int(source.max_file_size_bytes or 10485760)
+        allow_hidden = bool(source.allow_hidden_files)
+
+        selected: list[Path] = []
+        for path in candidates:
+            if not allow_hidden and any(part.startswith(".") for part in path.parts):
+                continue
+            if path.stat().st_size > max_size:
+                continue
+
+            ext = _normalize_extension(path.suffix)
+            if allowlist and ext not in allowlist:
+                continue
+
+            path_str = str(path)
+            if include and not any(fnmatch.fnmatch(path_str, pattern) for pattern in include):
+                continue
+            if exclude and any(fnmatch.fnmatch(path_str, pattern) for pattern in exclude):
+                continue
+            selected.append(path)
+
+        return selected
+
+    @staticmethod
+    def _read_text(path: Path) -> str:
+        return path.read_text(encoding="utf-8", errors="ignore")
+
+    async def _upsert_document(
+        self,
+        source: KnowledgeSourceModel,
+        path: Path,
+        text: str,
+    ) -> KnowledgeDocumentModel:
+        existing = await self._db.execute(
+            select(KnowledgeDocumentModel).where(
+                KnowledgeDocumentModel.source_id == source.id,
+                KnowledgeDocumentModel.path == str(path),
+            )
+        )
+        doc = existing.scalar_one_or_none()
+
+        checksum = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        relative_path = ""
+        root = source.root_path or source.source_uri
+        if root:
+            try:
+                relative_path = str(path.relative_to(Path(root).expanduser().resolve()))
+            except Exception:
+                relative_path = path.name
+
+        if not doc:
+            doc = KnowledgeDocumentModel(
+                id=str(uuid.uuid4()),
+                source_id=source.id,
+                workspace_id=source.workspace_id,
+                path=str(path),
+                relative_path=relative_path,
+                name=path.name,
+                extension=path.suffix,
+                mime_type="text/plain",
+                checksum=checksum,
+                size_bytes=len(text.encode("utf-8")),
+                status="indexed",
+                title=path.stem,
+                raw_text_length=len(text),
+                normalized_text_length=len(text),
+                last_seen_at=datetime.now(UTC),
+                last_indexed_at=datetime.now(UTC),
+            )
+            self._db.add(doc)
+            await self._db.flush()
+            return doc
+
+        doc.relative_path = relative_path
+        doc.name = path.name
+        doc.extension = path.suffix
+        doc.checksum = checksum
+        doc.size_bytes = len(text.encode("utf-8"))
+        doc.status = "indexed"
+        doc.title = path.stem
+        doc.raw_text_length = len(text)
+        doc.normalized_text_length = len(text)
+        doc.last_seen_at = datetime.now(UTC)
+        doc.last_indexed_at = datetime.now(UTC)
+        await self._db.flush()
+        return doc
+
+    async def _replace_chunks(
+        self,
+        source: KnowledgeSourceModel,
+        document: KnowledgeDocumentModel,
+        text: str,
+    ) -> int:
+        await self._db.execute(
+            delete(KnowledgeChunkModel).where(KnowledgeChunkModel.document_id == document.id)
+        )
+        chunks = _chunk_text(text)
+        for idx, content in enumerate(chunks):
+            self._db.add(
+                KnowledgeChunkModel(
+                    id=str(uuid.uuid4()),
+                    document_id=document.id,
+                    source_id=source.id,
+                    workspace_id=source.workspace_id,
+                    chunk_index=idx,
+                    content=content,
+                    token_count=len(content.split()),
+                    char_count=len(content),
+                    section_path="",
+                    heading_context="",
+                    language="",
+                    metadata_json={},
+                    embedding_status="pending",
+                )
+            )
+        document.chunks_count = len(chunks)
+        document.section_count = len(chunks)
+        await self._db.flush()
+        return len(chunks)
+
+    async def _count_documents(self, source_id: str) -> int:
+        result = await self._db.execute(
+            select(func.count())
+            .select_from(KnowledgeDocumentModel)
+            .where(KnowledgeDocumentModel.source_id == source_id)
+        )
+        return int(result.scalar_one() or 0)
+
+    async def _count_chunks(self, source_id: str) -> int:
+        result = await self._db.execute(
+            select(func.count())
+            .select_from(KnowledgeChunkModel)
+            .where(KnowledgeChunkModel.source_id == source_id)
+        )
+        return int(result.scalar_one() or 0)
+
+
+def _normalize_extension(extension: str) -> str:
+    ext = extension.strip().lower()
+    if not ext:
+        return ext
+    if not ext.startswith("."):
+        return "." + ext
+    return ext
+
+
+def _chunk_text(text: str, max_chars: int = 1200) -> list[str]:
+    normalized = text.replace("\r\n", "\n").strip()
+    if not normalized:
+        return []
+
+    paragraphs = [p.strip() for p in normalized.split("\n\n") if p.strip()]
+    chunks: list[str] = []
+    current = ""
+    for paragraph in paragraphs:
+        if not current:
+            current = paragraph
+            continue
+        if len(current) + 2 + len(paragraph) <= max_chars:
+            current = f"{current}\n\n{paragraph}"
+        else:
+            chunks.append(current)
+            current = paragraph
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _tokenize(text: str) -> list[str]:
+    raw_tokens = re.findall(r"\w+", text.lower())
+    return [token for token in raw_tokens if len(token) >= 2]

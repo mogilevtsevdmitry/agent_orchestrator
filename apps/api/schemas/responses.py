@@ -367,3 +367,21 @@ class RetrievalLogResponse(BaseModel):
     estimated_context_tokens: int = 0
     truncated: bool = False
     created_at: datetime | None = None
+
+
+class RetrievalChunkResponse(BaseModel):
+    id: str
+    document_id: str
+    source_id: str
+    content: str
+    token_count: int = 0
+    char_count: int = 0
+    score: int = 0
+
+
+class KnowledgeRetrieveResponse(BaseModel):
+    log_id: str
+    query_text: str
+    latency_ms: int = 0
+    selected_count: int = 0
+    chunks: list[RetrievalChunkResponse] = []

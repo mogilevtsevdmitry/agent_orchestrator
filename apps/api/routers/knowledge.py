@@ -9,11 +9,13 @@ from apps.api.dependencies import get_db
 from apps.api.schemas.requests import (
     CreateKnowledgeSourceRequest,
     CreateRetrievalProfileRequest,
+    KnowledgeRetrieveRequest,
     UpdateKnowledgeSourceRequest,
     UpdateRetrievalProfileRequest,
 )
 from apps.api.schemas.responses import (
     IngestionJobResponse,
+    KnowledgeRetrieveResponse,
     KnowledgeChunkResponse,
     KnowledgeDocumentResponse,
     KnowledgeSourceResponse,
@@ -285,6 +287,7 @@ async def list_jobs(
 async def trigger_indexing(
     source_id: str,
     job_type: str = "full_index",
+    run_now: bool = False,
     db: AsyncSession = Depends(get_db),
 ) -> IngestionJobResponse:
     svc = KnowledgeService(db)
@@ -292,6 +295,8 @@ async def trigger_indexing(
     if not source:
         raise HTTPException(status_code=404, detail="Knowledge source not found")
     job = await svc.create_ingestion_job(source_id=source_id, job_type=job_type)
+    if run_now:
+        job = await svc.run_ingestion_job(job.id) or job
     return _job_to_response(job)
 
 
@@ -302,6 +307,18 @@ async def get_job(
 ) -> IngestionJobResponse:
     svc = KnowledgeService(db)
     job = await svc.get_ingestion_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Ingestion job not found")
+    return _job_to_response(job)
+
+
+@router.post("/jobs/{job_id}/run", response_model=IngestionJobResponse)
+async def run_job(
+    job_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> IngestionJobResponse:
+    svc = KnowledgeService(db)
+    job = await svc.run_ingestion_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Ingestion job not found")
     return _job_to_response(job)
@@ -382,3 +399,21 @@ async def get_retrieval_log(
     if not log:
         raise HTTPException(status_code=404, detail="Retrieval log not found")
     return _retrieval_log_to_response(log)
+
+
+@router.post("/retrieve", response_model=KnowledgeRetrieveResponse)
+async def retrieve_context(
+    body: KnowledgeRetrieveRequest,
+    db: AsyncSession = Depends(get_db),
+) -> KnowledgeRetrieveResponse:
+    svc = KnowledgeService(db)
+    result = await svc.retrieve(
+        query_text=body.query_text,
+        workspace_id=body.workspace_id,
+        run_id=body.run_id,
+        step_id=body.step_id,
+        agent_id=body.agent_id,
+        top_k=body.top_k,
+        source_ids=body.source_ids,
+    )
+    return KnowledgeRetrieveResponse(**result)

@@ -121,7 +121,22 @@ class SequentialExecutor:
                     agent_name=step_model.agent_name,
                     instruction=step_model.instruction,
                 )
-                messages = self.context_builder.build(agent, step_schema, prior_outputs)
+                knowledge_context = await self._retrieve_knowledge_context(
+                    run=run,
+                    step_model=step_model,
+                    agent=agent,
+                )
+                messages = self.context_builder.build(
+                    agent,
+                    step_schema,
+                    prior_outputs,
+                    knowledge_snippets=knowledge_context["snippets"],
+                )
+                if knowledge_context["chunk_ids"]:
+                    step_model.input_data = {
+                        **(step_model.input_data or {}),
+                        "knowledge_chunk_ids": knowledge_context["chunk_ids"],
+                    }
 
                 try:
                     response = await self.llm.complete(
@@ -384,6 +399,38 @@ class SequentialExecutor:
             .order_by(ApprovalModel.created_at.desc())
         )
         return result.scalars().first()
+
+    async def _retrieve_knowledge_context(
+        self,
+        run: RunModel,
+        step_model: StepModel,
+        agent: AgentSchema,
+    ) -> dict[str, list[str]]:
+        cfg = (run.config or {}).get("knowledge") or {}
+        if not isinstance(cfg, dict) or not cfg.get("enabled"):
+            return {"snippets": [], "chunk_ids": []}
+
+        from libs.knowledge.service import KnowledgeService
+
+        service = KnowledgeService(self.session)
+        source_ids_raw = cfg.get("source_ids", [])
+        source_ids = [str(sid) for sid in source_ids_raw] if isinstance(source_ids_raw, list) else []
+        top_k = int(cfg.get("top_k", 5))
+        query = str(cfg.get("query", step_model.instruction))
+
+        result = await service.retrieve(
+            query_text=query,
+            workspace_id=run.workspace_id,
+            run_id=run.id,
+            step_id=step_model.id,
+            agent_id=agent.id,
+            top_k=top_k,
+            source_ids=source_ids,
+            autocommit=False,
+        )
+        snippets = [str(chunk["content"]) for chunk in result["chunks"] if chunk.get("content")]
+        chunk_ids = [str(chunk["id"]) for chunk in result["chunks"] if chunk.get("id")]
+        return {"snippets": snippets, "chunk_ids": chunk_ids}
 
 
 class ExecutionError(Exception):

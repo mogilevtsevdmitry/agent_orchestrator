@@ -341,6 +341,35 @@ async def test_execute_run_completes_approved_approval_gate(
     llm_service.complete.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_execute_run_injects_knowledge_context(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run(config={"knowledge": {"enabled": True}})
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(
+            executor,
+            "_retrieve_knowledge_context",
+            AsyncMock(return_value={"snippets": ["knowledge snippet"], "chunk_ids": ["chunk-1"]}),
+        ),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert context_builder.build.call_count == 1
+    _, kwargs = context_builder.build.call_args
+    assert kwargs["knowledge_snippets"] == ["knowledge snippet"]
+    assert step.input_data["knowledge_chunk_ids"] == ["chunk-1"]
+
+
 def test_execution_error_is_exception() -> None:
     err = ExecutionError("test")
     assert isinstance(err, Exception)

@@ -17,6 +17,7 @@ class ContextBuilder:
         agent: AgentSchema,
         step: StepSchema,
         prior_outputs: list[str] | None = None,
+        knowledge_snippets: list[str] | None = None,
     ) -> list[LLMMessage]:
         messages: list[LLMMessage] = []
 
@@ -32,6 +33,16 @@ class ContextBuilder:
                 LLMMessage(
                     role="user",
                     content=f"Previous step outputs for context:\n\n{context_text}",
+                )
+            )
+
+        # Retrieved knowledge chunks as contextual grounding
+        if knowledge_snippets:
+            knowledge_text = "\n\n---\n\n".join(knowledge_snippets)
+            messages.append(
+                LLMMessage(
+                    role="user",
+                    content=f"Knowledge context:\n\n{knowledge_text}",
                 )
             )
 

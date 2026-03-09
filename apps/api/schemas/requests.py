@@ -211,3 +211,13 @@ class UpdateRetrievalProfileRequest(BaseModel):
     reranking_enabled: bool | None = Field(None, description="Enable reranking")
     diversity_mode: str | None = Field(None, description="Diversity mode")
     chunk_priority_strategy: str | None = Field(None, description="Chunk priority strategy")
+
+
+class KnowledgeRetrieveRequest(BaseModel):
+    query_text: str = Field(min_length=1, description="Query text for retrieval")
+    workspace_id: str | None = Field(None, description="Workspace ID filter")
+    run_id: str | None = Field(None, description="Run ID for logging")
+    step_id: str | None = Field(None, description="Step ID for logging")
+    agent_id: str | None = Field(None, description="Agent ID for logging")
+    top_k: int = Field(5, ge=1, le=50, description="Number of chunks to return")
+    source_ids: list[str] = Field(default_factory=list, description="Optional source ID allowlist")
