@@ -280,6 +280,7 @@ Approval decisions (`/api/v1/approvals/{id}/approve|reject`) require reviewer/ad
 Operational procedures are documented in:
 
 - `docs/ops/README.md`
+- `docs/ops/quickstart.md`
 - `docs/ops/release_checklist.md`
 - `docs/ops/incident_response.md`
 - `docs/ops/production_readiness_checklist.md`

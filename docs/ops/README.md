@@ -5,6 +5,7 @@ This directory contains operational procedures required for production operation
 ## Structure
 
 - `runbooks/` — incident runbooks and recovery procedures
+- `quickstart.md` — быстрый сценарий релиза `pre/deploy/verify/rollback`
 - `release_checklist.md` — release checklist with rollback gate
 - `incident_response.md` — incident severity matrix and communication flow
 - `production_readiness_checklist.md` — final go-live checklist
