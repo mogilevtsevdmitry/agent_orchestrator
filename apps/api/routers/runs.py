@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apps.api.dependencies import get_db, get_run_dispatcher, get_tenant_context
 from apps.api.schemas.requests import CreateRunRequest
 from apps.api.schemas.responses import (
+    ArtifactContentResponse,
     ArtifactResponse,
     EventResponse,
     LogEventResponse,
@@ -30,6 +32,7 @@ from libs.domain.db.models import (
     RunModel,
     StepModel,
 )
+from libs.domain.config import get_settings
 from libs.domain.enums import RunStatus, StepStatus
 from libs.domain.tenancy import TenantContext
 from libs.registry.service import AgentRegistryService
@@ -410,6 +413,61 @@ async def get_run_artifacts(
     ]
 
 
+@router.get("/{run_id}/artifacts/{artifact_id}/content", response_model=ArtifactContentResponse)
+async def get_run_artifact_content(
+    run_id: str,
+    artifact_id: str,
+    max_chars: int = 200_000,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> ArtifactContentResponse:
+    await _get_run_or_404(run_id, db, tenant_context)
+    if max_chars < 1:
+        raise HTTPException(status_code=400, detail="max_chars must be greater than 0")
+
+    artifact = await _get_artifact_or_404(run_id, artifact_id, db)
+    content = await _resolve_artifact_content(artifact, db)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Artifact content is not available")
+
+    truncated = len(content) > max_chars
+    if truncated:
+        content = content[:max_chars]
+
+    return ArtifactContentResponse(
+        id=artifact.id,
+        step_id=artifact.step_id,
+        run_id=artifact.run_id,
+        path=artifact.path,
+        mime_type=artifact.mime_type,
+        size_bytes=artifact.size_bytes,
+        content=content,
+        truncated=truncated,
+    )
+
+
+@router.get("/{run_id}/artifacts/{artifact_id}/download")
+async def download_run_artifact(
+    run_id: str,
+    artifact_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> Response:
+    await _get_run_or_404(run_id, db, tenant_context)
+    artifact = await _get_artifact_or_404(run_id, artifact_id, db)
+    content = await _resolve_artifact_content(artifact, db)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Artifact content is not available")
+
+    filename = Path(artifact.path).name or f"{artifact.id}.txt"
+    mime_type = artifact.mime_type or "text/plain"
+    return Response(
+        content=content.encode("utf-8"),
+        media_type=mime_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/{run_id}/usage", response_model=UsageResponse)
 async def get_run_usage(
     run_id: str,
@@ -459,6 +517,73 @@ async def _get_run_or_404(
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     return run
+
+
+async def _get_artifact_or_404(
+    run_id: str,
+    artifact_id: str,
+    db: AsyncSession,
+) -> ArtifactModel:
+    result = await db.execute(
+        select(ArtifactModel).where(
+            ArtifactModel.id == artifact_id,
+            ArtifactModel.run_id == run_id,
+        )
+    )
+    artifact = result.scalar_one_or_none()
+    if not artifact:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    return artifact
+
+
+async def _resolve_artifact_content(
+    artifact: ArtifactModel,
+    db: AsyncSession,
+) -> str | None:
+    result = await db.execute(
+        select(StepModel).where(
+            StepModel.id == artifact.step_id,
+            StepModel.run_id == artifact.run_id,
+        )
+    )
+    step = result.scalar_one_or_none()
+    if step:
+        output_data = step.output_data or {}
+        content = output_data.get("content") if isinstance(output_data, dict) else None
+        if isinstance(content, str) and content:
+            return content
+
+    file_path = _resolve_artifact_path(artifact.path)
+    if not file_path:
+        return None
+    try:
+        return file_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return file_path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _resolve_artifact_path(path: str) -> Path | None:
+    # All artifact paths are treated as relative to the orchestrator artifacts directory.
+    base_dir = get_settings().artifacts_dir.resolve()
+    artifact_path = Path(path)
+    if artifact_path.is_absolute():
+        return None
+    candidate = (base_dir / artifact_path).resolve()
+    if not _is_within(candidate, base_dir):
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+def _is_within(path: Path, base_dir: Path) -> bool:
+    try:
+        path.relative_to(base_dir)
+        return True
+    except ValueError:
+        return False
 
 
 async def _queue_run_execution(

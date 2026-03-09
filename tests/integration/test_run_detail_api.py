@@ -246,3 +246,84 @@ class TestGetRunArtifacts:
     async def test_artifacts_404(self, api_client: AsyncClient):
         resp = await api_client.get(f"/api/v1/runs/{uuid.uuid4()}/artifacts")
         assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+class TestArtifactContent:
+
+    async def test_get_artifact_content_from_step_output(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session)
+        artifact_id = str(uuid.uuid4())
+
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.output_data = {"content": "# Done\n\nResult body"}
+        db_session.add(ArtifactModel(
+            id=artifact_id,
+            step_id=step_id,
+            run_id=run_id,
+            path=f"runs/{run_id}/steps/{step_id}/output.md",
+            mime_type="text/markdown",
+            size_bytes=18,
+        ))
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}/artifacts/{artifact_id}/content")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["id"] == artifact_id
+        assert data["mime_type"] == "text/markdown"
+        assert data["content"] == "# Done\n\nResult body"
+        assert data["truncated"] is False
+
+    async def test_get_artifact_content_404_when_missing(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, _step_id = await _seed_run(db_session)
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}/artifacts/{uuid.uuid4()}/content")
+        assert resp.status_code == 404
+
+    async def test_download_artifact_content(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session)
+        artifact_id = str(uuid.uuid4())
+
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.output_data = {"content": "final text"}
+        db_session.add(ArtifactModel(
+            id=artifact_id,
+            step_id=step_id,
+            run_id=run_id,
+            path=f"runs/{run_id}/steps/{step_id}/output.md",
+            mime_type="text/markdown",
+            size_bytes=10,
+        ))
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}/artifacts/{artifact_id}/download")
+        assert resp.status_code == 200
+        assert resp.text == "final text"
+        assert "attachment; filename=\"output.md\"" in resp.headers["content-disposition"]

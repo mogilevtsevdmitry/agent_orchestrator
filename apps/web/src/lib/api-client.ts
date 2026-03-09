@@ -86,6 +86,17 @@ export interface ArtifactResponse {
   created_at: string | null;
 }
 
+export interface ArtifactContentResponse {
+  id: string;
+  step_id: string;
+  run_id: string;
+  path: string;
+  mime_type: string;
+  size_bytes: number;
+  content: string;
+  truncated: boolean;
+}
+
 export interface ApprovalResponse {
   id: string;
   step_id: string;
@@ -645,6 +656,25 @@ export const api = {
   getRunLogs: (id: string, level?: string) =>
     request<LogEventResponse[]>(`/api/v1/runs/${id}/logs${buildQuery({ level })}`),
   getRunArtifacts: (id: string) => request<ArtifactResponse[]>(`/api/v1/runs/${id}/artifacts`),
+  getRunArtifactContent: (runId: string, artifactId: string, maxChars = 200000) =>
+    request<ArtifactContentResponse>(
+      `/api/v1/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/content${buildQuery({ max_chars: maxChars })}`
+    ),
+  downloadRunArtifact: async (runId: string, artifactId: string) => {
+    const url = `${BASE_URL}/api/v1/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/download`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const body = await response.json();
+        message = body.detail ?? body.message ?? message;
+      } catch {
+        // ignore parse errors
+      }
+      throw new ApiError(message, response.status);
+    }
+    return response.blob();
+  },
   getRunUsage: (id: string) => request<UsageResponse>(`/api/v1/runs/${id}/usage`),
   retryRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/retry`, { method: "POST" }),
   replanRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/replan`, { method: "POST" }),

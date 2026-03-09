@@ -115,6 +115,17 @@ class ArtifactResponse(BaseModel):
     created_at: datetime | None = None
 
 
+class ArtifactContentResponse(BaseModel):
+    id: str
+    step_id: str
+    run_id: str
+    path: str
+    mime_type: str = "text/plain"
+    size_bytes: int = 0
+    content: str
+    truncated: bool = False
+
+
 class ApprovalResponse(BaseModel):
     id: str
     step_id: str
