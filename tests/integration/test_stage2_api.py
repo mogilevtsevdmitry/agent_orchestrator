@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from httpx import AsyncClient
@@ -39,6 +41,49 @@ def _override_db(db_session):
     app.dependency_overrides[get_db] = override
 
 
+def _override_config_with_examples():
+    from apps.api.dependencies import get_config
+    from apps.api.main import app
+
+    examples_dir = Path(__file__).resolve().parents[2] / "docs" / "examples"
+    app.dependency_overrides[get_config] = lambda: SimpleNamespace(
+        agents_dir=examples_dir,
+        database_url="sqlite+aiosqlite://",
+        redis_url="redis://localhost:6379/0",
+        default_model="gpt-4o-mini",
+        litellm_api_base="",
+        litellm_api_key="",
+    )
+
+
+# ── Create run orchestration ─────────────────────────
+
+
+@pytest.mark.asyncio
+class TestCreateRunOrchestration:
+
+    async def test_create_run_queues_execution(self, api_client: AsyncClient, db_session: AsyncSession):
+        _override_db(db_session)
+        _override_config_with_examples()
+
+        resp = await api_client.post("/api/v1/runs", json={"user_task": "Implement feature"})
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["status"] == "ready"
+
+    async def test_create_run_idempotency_key(self, api_client: AsyncClient, db_session: AsyncSession):
+        _override_db(db_session)
+        _override_config_with_examples()
+
+        payload = {"user_task": "Build report", "idempotency_key": "run-create-123"}
+        first = await api_client.post("/api/v1/runs", json=payload)
+        second = await api_client.post("/api/v1/runs", json=payload)
+
+        assert first.status_code == 201
+        assert second.status_code == 201
+        assert first.json()["id"] == second.json()["id"]
+
+
 # ── Retry endpoint ────────────────────────────────────
 
 
@@ -58,7 +103,7 @@ class TestRetryRun:
         resp = await api_client.post(f"/api/v1/runs/{run_id}/retry")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["status"] == "created"
+        assert data["status"] == "ready"
         assert data["retry_count"] == 1
 
     async def test_retry_non_failed(self, api_client: AsyncClient, db_session: AsyncSession):
@@ -99,6 +144,25 @@ class TestReplanRun:
 
         resp = await api_client.post(f"/api/v1/runs/{run_id}/replan")
         assert resp.status_code == 400
+
+
+# ── Resume endpoint ───────────────────────────────────
+
+
+@pytest.mark.asyncio
+class TestResumeRun:
+
+    async def test_resume_paused_queues(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, _ = await _seed_run(db_session, status="paused")
+        _override_db(db_session)
+
+        resp = await api_client.post(f"/api/v1/runs/{run_id}/resume")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "queued"
+
+        run = await db_session.get(RunModel, run_id)
+        assert run is not None
+        assert run.status == "ready"
 
 
 # ── Enhanced artifact model ───────────────────────────

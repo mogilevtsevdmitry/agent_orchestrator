@@ -44,11 +44,16 @@ class SequentialExecutor:
         if not run:
             return
 
-        # Transition: created → ready → running
-        RunStateMachine.validate_transition(RunStatus(run.status), RunStatus.READY)
-        run.status = RunStatus.READY
+        # Transition: created → ready → running (or ready → running if already queued)
+        current_status = RunStatus(run.status)
+        if current_status == RunStatus.CREATED:
+            RunStateMachine.validate_transition(current_status, RunStatus.READY)
+            run.status = RunStatus.READY
+            current_status = RunStatus.READY
+
         RunStateMachine.validate_transition(RunStatus(run.status), RunStatus.RUNNING)
         run.status = RunStatus.RUNNING
+        run.started_at = datetime.now(UTC)
         emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "running"})
 
         # Get all steps ordered
@@ -156,10 +161,12 @@ class SequentialExecutor:
 
             # All steps completed
             run.status = RunStatus.COMPLETED
+            run.finished_at = datetime.now(UTC)
             emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
         except ExecutionError:
             run.status = RunStatus.FAILED
+            run.finished_at = datetime.now(UTC)
             emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "failed"})
 
         # Persist all events

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,3 +21,10 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 def get_config() -> Settings:
     return get_settings()
+
+
+def get_run_dispatcher() -> Callable[[str], None]:
+    """Dependency for background run dispatch."""
+    from apps.worker.tasks.step_tasks import enqueue_run_execution
+
+    return enqueue_run_execution

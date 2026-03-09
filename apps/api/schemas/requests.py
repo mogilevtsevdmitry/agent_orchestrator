@@ -8,6 +8,12 @@ from pydantic import BaseModel, Field
 class CreateRunRequest(BaseModel):
     user_task: str = Field(min_length=1, description="Task description")
     agent: str | None = Field(None, description="Agent name to use")
+    idempotency_key: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        description="Idempotency key for safe retries of run creation",
+    )
     config: dict | None = Field(None, description="Run configuration overrides")
 
 

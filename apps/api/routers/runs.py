@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import UTC, datetime
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_config, get_db
+from apps.api.dependencies import get_config, get_db, get_run_dispatcher
 from apps.api.schemas.requests import CreateRunRequest
 from apps.api.schemas.responses import (
     ArtifactResponse,
@@ -37,6 +40,7 @@ def _run_response(r: RunModel) -> RunResponse:
     return RunResponse(
         id=r.id,
         user_task=r.user_task,
+        idempotency_key=getattr(r, "idempotency_key", None),
         status=r.status,
         config=r.config,
         workspace_id=getattr(r, "workspace_id", None),
@@ -72,6 +76,7 @@ async def create_run(
     body: CreateRunRequest,
     db: AsyncSession = Depends(get_db),
     config: Settings = Depends(get_config),
+    dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
 ) -> RunResponse:
     from libs.registry.loader import scan_agents_dir
 
@@ -88,14 +93,23 @@ async def create_run(
     else:
         raise HTTPException(status_code=400, detail="No agents available")
 
+    if body.idempotency_key:
+        existing = await db.execute(
+            select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
+        )
+        run = existing.scalar_one_or_none()
+        if run:
+            return _run_response(run)
+
     run_id = str(uuid.uuid4())
     step_id = str(uuid.uuid4())
 
     run = RunModel(
         id=run_id,
         user_task=body.user_task,
+        idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
-        config=body.config,
+        config=body.config or {},
     )
     db.add(run)
 
@@ -108,7 +122,28 @@ async def create_run(
         status=StepStatus.PENDING,
     )
     db.add(step)
-    await db.commit()
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if body.idempotency_key:
+            existing = await db.execute(
+                select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
+            )
+            run = existing.scalar_one_or_none()
+            if run:
+                return _run_response(run)
+        raise HTTPException(status_code=409, detail="Failed to create run") from exc
+
+    await _queue_run_execution(
+        run_id=run_id,
+        db=db,
+        dispatcher=dispatcher,
+        allowed_from={RunStatus.CREATED},
+        rollback_to=RunStatus.CREATED,
+    )
+
     await db.refresh(run)
 
     return _run_response(run)
@@ -168,13 +203,24 @@ async def pause_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
 
 
 @router.post("/{run_id}/resume")
-async def resume_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
+async def resume_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+) -> dict:
     run = await _get_run_or_404(run_id, db)
     if run.status != RunStatus.PAUSED:
         raise HTTPException(status_code=400, detail="Run is not paused")
-    run.status = RunStatus.RUNNING
-    await db.commit()
-    return {"status": "running"}
+
+    await _queue_run_execution(
+        run_id=run_id,
+        db=db,
+        dispatcher=dispatcher,
+        allowed_from={RunStatus.PAUSED},
+        rollback_to=RunStatus.PAUSED,
+    )
+
+    return {"status": "queued"}
 
 
 @router.post("/{run_id}/cancel")
@@ -188,7 +234,11 @@ async def cancel_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
 
 
 @router.post("/{run_id}/retry", response_model=RunResponse)
-async def retry_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunResponse:
+async def retry_run(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+) -> RunResponse:
     """Retry a failed run by resetting its failed step and re-running."""
     run = await _get_run_or_404(run_id, db)
     if run.status != RunStatus.FAILED:
@@ -207,6 +257,15 @@ async def retry_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunRespo
     run.error = None
     run.retry_count = (run.retry_count or 0) + 1
     await db.commit()
+
+    await _queue_run_execution(
+        run_id=run_id,
+        db=db,
+        dispatcher=dispatcher,
+        allowed_from={RunStatus.CREATED},
+        rollback_to=RunStatus.FAILED,
+    )
+
     await db.refresh(run)
     return _run_response(run)
 
@@ -352,3 +411,48 @@ async def _get_run_or_404(run_id: str, db: AsyncSession) -> RunModel:
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     return run
+
+
+async def _queue_run_execution(
+    run_id: str,
+    db: AsyncSession,
+    dispatcher: Callable[[str], None],
+    allowed_from: set[RunStatus],
+    rollback_to: RunStatus,
+) -> None:
+    """Atomically transition run to READY and dispatch background execution."""
+    allowed_values = [status.value for status in allowed_from]
+
+    prepared = await db.execute(
+        update(RunModel)
+        .where(
+            RunModel.id == run_id,
+            RunModel.status.in_(allowed_values),
+        )
+        .values(
+            status=RunStatus.READY,
+            error=None,
+            updated_at=datetime.now(UTC),
+        )
+        .returning(RunModel.id)
+    )
+    prepared_id = prepared.scalar_one_or_none()
+    if not prepared_id:
+        raise HTTPException(status_code=409, detail="Run is already queued or executing")
+
+    await db.commit()
+
+    try:
+        dispatcher(run_id)
+    except Exception as exc:
+        await db.execute(
+            update(RunModel)
+            .where(RunModel.id == run_id, RunModel.status == RunStatus.READY)
+            .values(
+                status=rollback_to,
+                error=f"dispatch_failed: {exc}",
+                updated_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+        raise HTTPException(status_code=503, detail="Failed to dispatch run execution") from exc

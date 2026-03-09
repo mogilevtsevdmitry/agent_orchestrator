@@ -172,6 +172,7 @@ class PipelineSchema(BaseModel):
 class RunSchema(BaseModel):
     id: str = Field(default_factory=_uuid)
     user_task: str
+    idempotency_key: str | None = None
     status: RunStatus = RunStatus.CREATED
     pipeline: PipelineSchema | None = None
     config: dict[str, Any] = Field(default_factory=dict)

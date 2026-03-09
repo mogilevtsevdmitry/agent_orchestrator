@@ -20,6 +20,7 @@ export interface AgentResponse {
 export interface RunResponse {
   id: string;
   user_task: string;
+  idempotency_key: string | null;
   status: string;
   config: Record<string, unknown>;
   workspace_id: string | null;
@@ -192,6 +193,7 @@ export interface HealthResponse {
 export interface CreateRunRequest {
   user_task: string;
   agent?: string;
+  idempotency_key?: string;
   config?: Record<string, unknown>;
 }
 

@@ -10,7 +10,7 @@ from sqlalchemy import JSON
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from apps.api.dependencies import get_db
+from apps.api.dependencies import get_db, get_run_dispatcher
 from apps.api.main import app
 from libs.domain.db.base import Base
 
@@ -83,6 +83,7 @@ async def api_client():
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_run_dispatcher] = lambda: (lambda _run_id: None)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

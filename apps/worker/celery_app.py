@@ -30,6 +30,7 @@ def create_celery_app() -> Celery:
             "low": {"exchange": "low", "routing_key": "low"},
         },
         task_routes={
+            "apps.worker.tasks.step_tasks.execute_run": {"queue": "default"},
             "apps.worker.tasks.step_tasks.execute_step": {"queue": "default"},
             "apps.worker.tasks.event_tasks.process_event": {"queue": "low"},
         },

@@ -25,9 +25,8 @@ async def _create_run(task: str, agent_name: str | None) -> None:
     from libs.domain.db.base import async_session_factory, init_engine
     from libs.domain.db.models import RunModel, StepModel
     from libs.domain.enums import RunStatus, StepStatus
-    from libs.engine.executor import SequentialExecutor
     from libs.registry.loader import scan_agents_dir
-    from libs.runtime.llm_service import LLMService
+    from apps.worker.tasks.step_tasks import enqueue_run_execution
 
     settings = get_settings()
     init_engine(settings.database_url)
@@ -73,21 +72,22 @@ async def _create_run(task: str, agent_name: str | None) -> None:
             status=StepStatus.PENDING,
         )
         session.add(step)
-        await session.flush()
+        run.status = RunStatus.READY
+        await session.commit()
 
         console.print(f"Created run [dim]{run_id[:12]}...[/]")
-        console.print("[yellow]Executing...[/]")
+        console.print("[yellow]Queueing run for worker execution...[/]")
 
-        # Execute
-        llm = LLMService(settings=settings)
-        executor = SequentialExecutor(session, llm)
-        await executor.execute_run(run_id, agents_map)
+        try:
+            enqueue_run_execution(run_id)
+        except Exception as exc:
+            run.status = RunStatus.CREATED
+            run.error = f"dispatch_failed: {exc}"
+            await session.commit()
+            console.print(f"[red]Failed to queue run:[/] {exc}")
+            return
 
-        await session.refresh(run)
-        if run.status == RunStatus.COMPLETED:
-            console.print(f"[green]Run completed![/] ID: {run_id[:12]}")
-        else:
-            console.print(f"[red]Run failed![/] Status: {run.status}")
+        console.print(f"[green]Run queued.[/] ID: {run_id[:12]}")
 
 
 @app.command("list")

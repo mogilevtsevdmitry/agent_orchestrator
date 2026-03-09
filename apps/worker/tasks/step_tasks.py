@@ -1,19 +1,36 @@
-"""Celery tasks for step execution."""
+"""Celery tasks for run and step execution."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 from apps.worker.celery_app import celery_app
 
 
+@celery_app.task(bind=True, name="execute_run", max_retries=3)
+def execute_run(self, run_id: str) -> dict:
+    """Execute a run asynchronously."""
+    return asyncio.run(_execute_run(run_id))
+
+
 @celery_app.task(bind=True, name="execute_step", max_retries=3)
 def execute_step(self, run_id: str, step_id: str) -> dict:
-    """Execute a single step asynchronously."""
-    return asyncio.run(_execute_step(run_id, step_id))
+    """Backward-compatible alias for legacy step task routing."""
+    return asyncio.run(_execute_run(run_id))
 
 
-async def _execute_step(run_id: str, step_id: str) -> dict:
+def enqueue_run_execution(run_id: str) -> None:
+    """Send run execution task to Celery."""
+    execute_run.delay(run_id)
+
+
+def get_run_dispatcher() -> Callable[[str], None]:
+    """Helper used by non-FastAPI entrypoints."""
+    return enqueue_run_execution
+
+
+async def _execute_run(run_id: str) -> dict:
     from libs.domain.config import get_settings
     from libs.domain.db.base import get_session_factory
     from libs.engine.executor import SequentialExecutor

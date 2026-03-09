@@ -49,6 +49,7 @@ class AgentDetailResponse(BaseModel):
 class RunResponse(BaseModel):
     id: str
     user_task: str
+    idempotency_key: str | None = None
     status: str
     config: dict[str, Any] | None = None
     workspace_id: str | None = None
