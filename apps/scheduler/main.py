@@ -94,12 +94,28 @@ async def check_stuck_runs() -> None:
             await session.commit()
 
 
+async def prune_operational_data() -> None:
+    """Prune old events/logs/artifacts/ledger data based on retention settings."""
+    from libs.domain.config import get_settings
+    from libs.domain.db.base import get_session_factory
+    from libs.domain.db.maintenance import prune_old_records
+
+    settings = get_settings()
+    factory = get_session_factory(settings.database_url)
+    async with factory() as session:
+        stats = await prune_old_records(session, retention_days=settings.data_retention_days)
+        total_deleted = sum(stats.values())
+        if total_deleted:
+            logger.info("maintenance_pruned_data", retention_days=settings.data_retention_days, **stats)
+
+
 def main() -> None:
     setup_logging(json_output=True)
 
     scheduler = SchedulerService()
     scheduler.add_job("expire_approvals", 60, check_expired_approvals)
     scheduler.add_job("check_stuck_runs", 300, check_stuck_runs)
+    scheduler.add_job("prune_operational_data", 3600, prune_operational_data)
 
     loop = asyncio.new_event_loop()
 

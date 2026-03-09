@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     api_keys: str = ""
     admin_api_keys: str = ""
     default_tenant_id: str = "default"
+    data_retention_days: int = 30
 
     @field_validator("orchestrator_root_dir", mode="before")
     @classmethod

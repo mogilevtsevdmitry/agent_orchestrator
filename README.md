@@ -234,6 +234,7 @@ All settings are managed via environment variables (`.env` file):
 | `API_KEYS`              | *(empty)*                  | Comma-separated user API keys    |
 | `ADMIN_API_KEYS`        | *(empty)*                  | Comma-separated admin API keys   |
 | `DEFAULT_TENANT_ID`     | `default`                  | Fallback tenant id               |
+| `DATA_RETENTION_DAYS`   | `30`                       | Retention for events/logs data   |
 
 
 ### LLM Providers
