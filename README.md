@@ -282,7 +282,13 @@ Operational procedures are documented in:
 - `docs/ops/README.md`
 - `docs/ops/release_checklist.md`
 - `docs/ops/incident_response.md`
+- `docs/ops/production_readiness_checklist.md`
 - `docs/ops/runbooks/*.md`
+
+Environment profiles:
+
+- `config/profiles/staging.env.example`
+- `config/profiles/production.env.example`
 
 Production helper scripts:
 
@@ -298,6 +304,9 @@ scripts/ops/drill_backup_restore.sh
 
 # Post-deploy smoke checks
 scripts/ops/smoke_check.sh
+
+# Final pre-release readiness gate
+scripts/ops/readiness_check.sh
 ```
 
 ## Running Tests
