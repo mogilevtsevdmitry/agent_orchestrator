@@ -5,6 +5,8 @@ import { useTranslation } from "@/lib/i18n";
 import type { Language } from "@/lib/i18n/translations";
 import { PageHeader } from "@/components/shared/page-header";
 import { cn } from "@/lib/utils";
+import { WorkspacesSection } from "@/components/workspaces/workspaces-section";
+import { PermissionsSection } from "@/components/permissions/permissions-section";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
@@ -70,6 +72,12 @@ export function SettingsPage() {
             </Select.Portal>
           </Select.Root>
         </div>
+
+        {/* Workspaces Section */}
+        <WorkspacesSection />
+
+        {/* Permission Profiles Section */}
+        <PermissionsSection />
 
         {/* System Status Card */}
         <div className="rounded-xl border border-border bg-card p-6">

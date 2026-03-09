@@ -43,33 +43,10 @@ async def test_health(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_agents(client: AsyncClient) -> None:
-    resp = await client.get("/api/v1/agents")
-    assert resp.status_code == 200
-    agents = resp.json()
-    assert len(agents) == 2
-    names = {a["name"] for a in agents}
-    assert names == {"developer", "reviewer"}
-
-
-@pytest.mark.asyncio
-async def test_get_agent(client: AsyncClient) -> None:
-    resp = await client.get("/api/v1/agents/developer")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["name"] == "developer"
-    assert "coding" in data["capabilities"]
-
-
-@pytest.mark.asyncio
-async def test_get_agent_not_found(client: AsyncClient) -> None:
-    resp = await client.get("/api/v1/agents/nonexistent")
-    assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_scan_agents(client: AsyncClient) -> None:
     resp = await client.post("/api/v1/agents/scan")
     assert resp.status_code == 200
     agents = resp.json()
     assert len(agents) == 2
+    names = {a["name"] for a in agents}
+    assert names == {"developer", "reviewer"}

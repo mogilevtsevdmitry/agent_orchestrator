@@ -7,13 +7,17 @@ import { useTranslation } from "@/lib/i18n";
 import { RunHeader } from "./run-header";
 import { StepTimeline } from "./step-timeline";
 import { EventsTab } from "./events-tab";
+import { LogsTab } from "./logs-tab";
+import { ArtifactsTab } from "./artifacts-tab";
 import { UsageTab } from "./usage-tab";
 import { cn } from "@/lib/utils";
 
-const TAB_KEYS = ["steps", "events", "usage"] as const;
+const TAB_KEYS = ["steps", "events", "logs", "artifacts", "usage"] as const;
 const TAB_I18N: Record<string, string> = {
   steps: "runDetail.steps",
   events: "runDetail.events",
+  logs: "runDetail.logs",
+  artifacts: "runDetail.artifacts",
   usage: "runDetail.usage",
 };
 
@@ -92,6 +96,12 @@ export function RunDetailPage() {
         </Tabs.Content>
         <Tabs.Content value="events">
           <EventsTab runId={run.id} />
+        </Tabs.Content>
+        <Tabs.Content value="logs">
+          <LogsTab runId={run.id} />
+        </Tabs.Content>
+        <Tabs.Content value="artifacts">
+          <ArtifactsTab runId={run.id} />
         </Tabs.Content>
         <Tabs.Content value="usage">
           <UsageTab runId={run.id} />

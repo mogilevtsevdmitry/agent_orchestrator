@@ -31,33 +31,7 @@ def init(
     config_dir = target / "config"
     config_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create example agent if agents dir is empty
-    agents_dir = settings.agents_dir
-    if not any(agents_dir.iterdir()) if agents_dir.exists() else True:
-        _create_example_agent(agents_dir)
-
     console.print("[green]Done![/] Directory structure created:")
     console.print(f"  {target}/agents/       — agent definitions")
     console.print(f"  {target}/storage/      — artifacts and logs")
     console.print(f"  {target}/config/       — configuration files")
-
-
-def _create_example_agent(agents_dir: Path) -> None:
-    example_dir = agents_dir / "example"
-    example_dir.mkdir(parents=True, exist_ok=True)
-
-    (example_dir / "agent.yaml").write_text(
-        "name: example\n"
-        "description: Example agent for getting started\n"
-        "capabilities: [coding]\n"
-        "model_profile:\n"
-        "  model_name: gpt-4o-mini\n"
-        "  temperature: 0.3\n"
-        "  max_tokens: 4096\n"
-    )
-
-    (example_dir / "system_prompt.md").write_text(
-        "You are a helpful assistant.\n\nFollow the instructions carefully.\n"
-    )
-
-    console.print("  Created example agent in agents/example/")

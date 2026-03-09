@@ -4,24 +4,67 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import get_config, get_db
 from apps.api.schemas.requests import CreateRunRequest
 from apps.api.schemas.responses import (
+    ArtifactResponse,
     EventResponse,
+    LogEventResponse,
     RunDetailResponse,
     RunResponse,
     StepResponse,
     UsageResponse,
 )
 from libs.domain.config import Settings
-from libs.domain.db.models import EventModel, LedgerEventModel, RunModel, StepModel
+from libs.domain.db.models import (
+    ArtifactModel,
+    EventModel,
+    LedgerEventModel,
+    LogEventModel,
+    RunModel,
+    StepModel,
+)
 from libs.domain.enums import RunStatus, StepStatus
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
+
+
+def _run_response(r: RunModel) -> RunResponse:
+    return RunResponse(
+        id=r.id,
+        user_task=r.user_task,
+        status=r.status,
+        config=r.config,
+        workspace_id=getattr(r, "workspace_id", None),
+        blocked_reason=getattr(r, "blocked_reason", None),
+        current_step_order=getattr(r, "current_step_order", 0),
+        retry_count=getattr(r, "retry_count", 0),
+        started_at=getattr(r, "started_at", None),
+        finished_at=getattr(r, "finished_at", None),
+        created_at=r.created_at,
+        updated_at=r.updated_at,
+    )
+
+
+def _step_response(s: StepModel) -> StepResponse:
+    return StepResponse(
+        id=s.id,
+        agent_name=s.agent_name,
+        instruction=s.instruction,
+        status=s.status,
+        order=s.order,
+        title=getattr(s, "title", ""),
+        duration_ms=getattr(s, "duration_ms", 0),
+        validation_status=getattr(s, "validation_status", ""),
+        output_summary=getattr(s, "output_summary", ""),
+        failure_reason=getattr(s, "failure_reason", None),
+        started_at=s.started_at,
+        completed_at=s.completed_at,
+    )
 
 
 @router.post("", response_model=RunResponse, status_code=201)
@@ -68,14 +111,7 @@ async def create_run(
     await db.commit()
     await db.refresh(run)
 
-    return RunResponse(
-        id=run.id,
-        user_task=run.user_task,
-        status=run.status,
-        config=run.config,
-        created_at=run.created_at,
-        updated_at=run.updated_at,
-    )
+    return _run_response(run)
 
 
 @router.get("", response_model=list[RunResponse])
@@ -91,18 +127,7 @@ async def list_runs(
 
     result = await db.execute(stmt)
     runs = result.scalars().all()
-
-    return [
-        RunResponse(
-            id=r.id,
-            user_task=r.user_task,
-            status=r.status,
-            config=r.config,
-            created_at=r.created_at,
-            updated_at=r.updated_at,
-        )
-        for r in runs
-    ]
+    return [_run_response(r) for r in runs]
 
 
 @router.get("/{run_id}", response_model=RunDetailResponse)
@@ -118,27 +143,18 @@ async def get_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunDetailR
     steps = steps_result.scalars().all()
 
     return RunDetailResponse(
-        run=RunResponse(
-            id=run.id,
-            user_task=run.user_task,
-            status=run.status,
-            config=run.config,
-            created_at=run.created_at,
-            updated_at=run.updated_at,
-        ),
-        steps=[
-            StepResponse(
-                id=s.id,
-                agent_name=s.agent_name,
-                instruction=s.instruction,
-                status=s.status,
-                order=s.order,
-                started_at=s.started_at,
-                completed_at=s.completed_at,
-            )
-            for s in steps
-        ],
+        run=_run_response(run),
+        steps=[_step_response(s) for s in steps],
     )
+
+
+@router.get("/{run_id}/steps", response_model=list[StepResponse])
+async def get_run_steps(run_id: str, db: AsyncSession = Depends(get_db)) -> list[StepResponse]:
+    await _get_run_or_404(run_id, db)
+    result = await db.execute(
+        select(StepModel).where(StepModel.run_id == run_id).order_by(StepModel.order)
+    )
+    return [_step_response(s) for s in result.scalars().all()]
 
 
 @router.post("/{run_id}/pause")
@@ -171,6 +187,48 @@ async def cancel_run(run_id: str, db: AsyncSession = Depends(get_db)) -> dict:
     return {"status": "cancelled"}
 
 
+@router.post("/{run_id}/retry", response_model=RunResponse)
+async def retry_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunResponse:
+    """Retry a failed run by resetting its failed step and re-running."""
+    run = await _get_run_or_404(run_id, db)
+    if run.status != RunStatus.FAILED:
+        raise HTTPException(status_code=400, detail="Only failed runs can be retried")
+    # Reset failed steps to pending
+    result = await db.execute(
+        select(StepModel)
+        .where(StepModel.run_id == run_id, StepModel.status == StepStatus.FAILED)
+    )
+    for step in result.scalars().all():
+        step.status = StepStatus.PENDING
+        step.error = None
+        step.failure_reason = None
+        step.retry_count = (step.retry_count or 0) + 1
+    run.status = RunStatus.CREATED
+    run.error = None
+    run.retry_count = (run.retry_count or 0) + 1
+    await db.commit()
+    await db.refresh(run)
+    return _run_response(run)
+
+
+@router.post("/{run_id}/replan", response_model=RunResponse)
+async def replan_run(run_id: str, db: AsyncSession = Depends(get_db)) -> RunResponse:
+    """Replan a run by clearing all steps and resetting to CREATED status."""
+    run = await _get_run_or_404(run_id, db)
+    if run.status in (RunStatus.RUNNING,):
+        raise HTTPException(status_code=400, detail="Cannot replan a running run")
+    # Remove all existing steps
+    result = await db.execute(select(StepModel).where(StepModel.run_id == run_id))
+    for step in result.scalars().all():
+        await db.delete(step)
+    run.status = RunStatus.CREATED
+    run.error = None
+    run.pipeline = None
+    await db.commit()
+    await db.refresh(run)
+    return _run_response(run)
+
+
 @router.get("/{run_id}/events", response_model=list[EventResponse])
 async def get_run_events(run_id: str, db: AsyncSession = Depends(get_db)) -> list[EventResponse]:
     result = await db.execute(
@@ -187,6 +245,73 @@ async def get_run_events(run_id: str, db: AsyncSession = Depends(get_db)) -> lis
             timestamp=e.timestamp,
         )
         for e in events
+    ]
+
+
+@router.get("/{run_id}/logs", response_model=list[LogEventResponse])
+async def get_run_logs(
+    run_id: str,
+    level: str | None = None,
+    step_id: str | None = None,
+    event_type: str | None = None,
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+) -> list[LogEventResponse]:
+    await _get_run_or_404(run_id, db)
+    stmt = (
+        select(LogEventModel)
+        .where(LogEventModel.run_id == run_id)
+        .order_by(LogEventModel.created_at)
+        .limit(limit)
+    )
+    if level:
+        stmt = stmt.where(LogEventModel.level == level)
+    if step_id:
+        stmt = stmt.where(LogEventModel.step_id == step_id)
+    if event_type:
+        stmt = stmt.where(LogEventModel.event_type == event_type)
+
+    result = await db.execute(stmt)
+    return [
+        LogEventResponse(
+            id=le.id,
+            run_id=le.run_id,
+            step_id=le.step_id,
+            agent_id=le.agent_id,
+            level=le.level,
+            event_type=le.event_type,
+            message=le.message,
+            payload_json=le.payload_json or {},
+            created_at=le.created_at,
+        )
+        for le in result.scalars().all()
+    ]
+
+
+@router.get("/{run_id}/artifacts", response_model=list[ArtifactResponse])
+async def get_run_artifacts(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> list[ArtifactResponse]:
+    await _get_run_or_404(run_id, db)
+    result = await db.execute(
+        select(ArtifactModel)
+        .where(ArtifactModel.run_id == run_id)
+        .order_by(ArtifactModel.created_at)
+    )
+    return [
+        ArtifactResponse(
+            id=a.id,
+            step_id=a.step_id,
+            run_id=a.run_id,
+            path=a.path,
+            checksum=a.checksum,
+            mime_type=a.mime_type,
+            size_bytes=a.size_bytes,
+            tags=a.tags or [],
+            created_at=a.created_at,
+        )
+        for a in result.scalars().all()
     ]
 
 

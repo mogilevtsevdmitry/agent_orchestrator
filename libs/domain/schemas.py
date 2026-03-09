@@ -10,10 +10,18 @@ from pydantic import BaseModel, Field
 
 from libs.domain.enums import (
     ApprovalStatus,
+    AuthMode,
     EventType,
+    FileScope,
+    HealthStatus,
+    NetworkMode,
+    ProviderType,
     RunStatus,
     StepStatus,
     StepType,
+    ToolMode,
+    WorkspaceStatus,
+    WriteScope,
 )
 
 
@@ -23,6 +31,81 @@ def _uuid() -> str:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+# ── Workspace ─────────────────────────────────────────
+
+
+class WorkspaceSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    name: str
+    slug: str
+    description: str = ""
+    status: WorkspaceStatus = WorkspaceStatus.ACTIVE
+    root_directory: str
+    agents_directory: str
+    documents_directory: str = ""
+    artifacts_directory: str = ""
+    logs_directory: str = ""
+    default_provider_id: str | None = None
+    default_permission_profile_id: str | None = None
+    is_default: bool = False
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+# ── Provider ──────────────────────────────────────────
+
+class ProviderSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    name: str
+    slug: str
+    type: ProviderType
+    base_url: str = ""
+    auth_mode: AuthMode = AuthMode.API_KEY
+    api_key_ref: str = ""
+    enabled: bool = True
+    is_default: bool = False
+    health_status: HealthStatus = HealthStatus.UNKNOWN
+    last_health_check_at: datetime | None = None
+    last_health_error: str | None = None
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class ProviderModelSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    provider_id: str
+    model_name: str
+    display_name: str = ""
+    enabled: bool = True
+    is_default: bool = False
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+# ── Permission Profile ────────────────────────────────
+
+
+class PermissionProfileSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    name: str
+    slug: str
+    description: str = ""
+    file_read_scope: FileScope = FileScope.WORKSPACE_ONLY
+    file_write_scope: WriteScope = WriteScope.NONE
+    allowed_directories_json: list[str] = Field(default_factory=list)
+    network_access_mode: NetworkMode = NetworkMode.DENIED
+    allowed_domains_json: list[str] = Field(default_factory=list)
+    shell_access: bool = False
+    tool_access_mode: ToolMode = ToolMode.NONE
+    allowed_tools_json: list[str] = Field(default_factory=list)
+    requires_approval_for_write: bool = False
+    requires_approval_for_network: bool = False
+    enabled: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
 
 
 # ── Agent ──────────────────────────────────────────────
@@ -37,17 +120,30 @@ class ModelProfile(BaseModel):
 class AgentSchema(BaseModel):
     id: str = Field(default_factory=_uuid)
     name: str
+    slug: str | None = None
     description: str = ""
     version: str = "0.0.1"
+    role: str = ""
     capabilities: list[str] = Field(default_factory=list)
     model_profile: ModelProfile = Field(default_factory=ModelProfile)
     tool_grants: list[str] = Field(default_factory=list)
     policies: dict[str, Any] = Field(default_factory=dict)
     root_path: str = ""
+    working_directory: str = ""
+    system_prompt: str = ""
+    prompt_source: str = "file"
+    provider_id: str | None = None
+    model_name: str = ""
+    temperature: float = 0.3
+    max_tokens: int = 4096
+    enabled: bool = True
+    tags_json: list[str] = Field(default_factory=list)
     quality_score: float = 0.0
     avg_cost: float = 0.0
     avg_latency: float = 0.0
     total_runs: int = 0
+    workspace_id: str | None = None
+    permission_profile_id: str | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -80,6 +176,15 @@ class RunSchema(BaseModel):
     pipeline: PipelineSchema | None = None
     config: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    workspace_id: str | None = None
+    pipeline_id: str | None = None
+    current_step_order: int = 0
+    current_agent_id: str | None = None
+    blocked_reason: str | None = None
+    retry_count: int = 0
+    resume_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -101,6 +206,11 @@ class StepSchema(BaseModel):
     output_data: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     retry_count: int = 0
+    title: str = ""
+    duration_ms: int = 0
+    validation_status: str = ""
+    output_summary: str = ""
+    failure_reason: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
@@ -173,3 +283,18 @@ class EventSchema(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     correlation_id: str | None = None
     timestamp: datetime = Field(default_factory=_now)
+
+
+# ── Log Event ────────────────────────────────────────
+
+
+class LogEventSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    run_id: str
+    step_id: str | None = None
+    agent_id: str | None = None
+    level: str = "info"
+    event_type: str = ""
+    message: str
+    payload_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_now)

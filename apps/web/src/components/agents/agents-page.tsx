@@ -1,21 +1,19 @@
 import { useState } from "react";
-import { Bot, RefreshCw } from "lucide-react";
+import { Bot, Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { useAgents, useScanAgents } from "@/hooks/use-agents";
-import type { AgentResponse } from "@/lib/api-client";
 import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { AgentCard } from "./agent-card";
-import { AgentDetailDialog } from "./agent-detail-dialog";
+import { AgentEditFormDialog } from "./agent-edit-form-dialog";
 import { cn } from "@/lib/utils";
 
 export function AgentsPage() {
   const { t } = useTranslation();
-  const [selectedAgent, setSelectedAgent] = useState<AgentResponse | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
   const agentsQuery = useAgents();
   const scanMutation = useScanAgents();
+  const [createOpen, setCreateOpen] = useState(false);
 
   function handleScan() {
     scanMutation.mutate(undefined, {
@@ -28,28 +26,32 @@ export function AgentsPage() {
     });
   }
 
-  function handleAgentClick(agent: AgentResponse) {
-    setSelectedAgent(agent);
-    setDialogOpen(true);
-  }
-
   return (
     <div>
       <PageHeader
         title={t("agents.title")}
         description={t("agents.description")}
       >
-        <button
-          onClick={handleScan}
-          disabled={scanMutation.isPending}
-          className={cn(
-            "inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium transition-colors",
-            "hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed"
-          )}
-        >
-          <RefreshCw className={cn("h-4 w-4", scanMutation.isPending && "animate-spin")} />
-          {t("agents.scanDirectory")}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={handleScan}
+            disabled={scanMutation.isPending}
+            className={cn(
+              "inline-flex items-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm font-medium transition-colors",
+              "hover:bg-muted disabled:opacity-50 disabled:cursor-not-allowed"
+            )}
+          >
+            <RefreshCw className={cn("h-4 w-4", scanMutation.isPending && "animate-spin")} />
+            {t("agents.scanDirectory")}
+          </button>
+          <button
+            onClick={() => setCreateOpen(true)}
+            className="inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium hover:bg-primary/90 transition-colors"
+          >
+            <Plus className="h-4 w-4" />
+            {t("agentDetail.createAgent")}
+          </button>
+        </div>
       </PageHeader>
 
       {agentsQuery.isLoading ? (
@@ -79,19 +81,14 @@ export function AgentsPage() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {agentsQuery.data?.map((agent) => (
-            <AgentCard
-              key={agent.name}
-              agent={agent}
-              onClick={() => handleAgentClick(agent)}
-            />
+            <AgentCard key={agent.id} agent={agent} />
           ))}
         </div>
       )}
 
-      <AgentDetailDialog
-        agent={selectedAgent}
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
+      <AgentEditFormDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
       />
     </div>
   );

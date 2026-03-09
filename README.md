@@ -50,11 +50,13 @@ uv run uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --reload
 
 After starting, open in your browser:
 
-| URL | Description |
-|-----|-------------|
-| http://localhost:8000/docs | **Swagger UI** — interactive API documentation with "Try it out" |
-| http://localhost:8000/redoc | **ReDoc** — alternative readable API docs |
-| http://localhost:8000/health | Health check endpoint |
+
+| URL                                                          | Description                                                      |
+| ------------------------------------------------------------ | ---------------------------------------------------------------- |
+| [http://localhost:8000/docs](http://localhost:8000/docs)     | **Swagger UI** — interactive API documentation with "Try it out" |
+| [http://localhost:8000/redoc](http://localhost:8000/redoc)   | **ReDoc** — alternative readable API docs                        |
+| [http://localhost:8000/health](http://localhost:8000/health) | Health check endpoint                                            |
+
 
 ### Swagger UI
 
@@ -83,20 +85,22 @@ uv run uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --reload
 cd apps/web && npm run dev
 ```
 
-Open **http://localhost:5173** in your browser.
+Open **[http://localhost:5173](http://localhost:5173)** in your browser.
 
 > The Vite dev server proxies `/api` and `/health` requests to the API at `localhost:8000`.
 
 ### Features
 
-| Page | Description |
-|------|-------------|
-| **Dashboard** | Summary cards (total runs, active, pending approvals, health), recent runs list |
-| **Agents** | Agent cards grid, scan directory, agent detail dialog with model config |
-| **Runs** | Runs table with status filter, create new run dialog (task + agent selection) |
-| **Run Detail** | Tabs: Steps timeline, Events log with JSON payloads, Usage/cost breakdown |
-| **Approvals** | Pending/All tabs, approve/reject with reviewer name and comment |
-| **Settings** | System health status, API configuration, polling intervals |
+
+| Page           | Description                                                                     |
+| -------------- | ------------------------------------------------------------------------------- |
+| **Dashboard**  | Summary cards (total runs, active, pending approvals, health), recent runs list |
+| **Agents**     | Agent cards grid, scan directory, agent detail dialog with model config         |
+| **Runs**       | Runs table with status filter, create new run dialog (task + agent selection)   |
+| **Run Detail** | Tabs: Steps timeline, Events log with JSON payloads, Usage/cost breakdown       |
+| **Approvals**  | Pending/All tabs, approve/reject with reviewer name and comment                 |
+| **Settings**   | System health status, API configuration, polling intervals                      |
+
 
 ### Themes
 
@@ -133,23 +137,25 @@ uv run orch run logs <run_id>                 # Event log for a run
 
 ## API Endpoints
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/health` | Health check |
-| `GET` | `/api/v1/agents` | List agents |
-| `GET` | `/api/v1/agents/{name}` | Agent details |
-| `POST` | `/api/v1/agents/scan` | Re-scan agents directory |
-| `POST` | `/api/v1/runs` | Create a run |
-| `GET` | `/api/v1/runs` | List runs (filter: `?status=running`) |
-| `GET` | `/api/v1/runs/{id}` | Run details with steps |
-| `POST` | `/api/v1/runs/{id}/pause` | Pause a running run |
-| `POST` | `/api/v1/runs/{id}/resume` | Resume a paused run |
-| `POST` | `/api/v1/runs/{id}/cancel` | Cancel a run |
-| `GET` | `/api/v1/runs/{id}/events` | Event log |
-| `GET` | `/api/v1/runs/{id}/usage` | Token usage and cost |
-| `GET` | `/api/v1/approvals` | List approvals (filter: `?status=pending`) |
-| `POST` | `/api/v1/approvals/{id}/approve` | Approve |
-| `POST` | `/api/v1/approvals/{id}/reject` | Reject |
+
+| Method | Endpoint                         | Description                                |
+| ------ | -------------------------------- | ------------------------------------------ |
+| `GET`  | `/health`                        | Health check                               |
+| `GET`  | `/api/v1/agents`                 | List agents                                |
+| `GET`  | `/api/v1/agents/{name}`          | Agent details                              |
+| `POST` | `/api/v1/agents/scan`            | Re-scan agents directory                   |
+| `POST` | `/api/v1/runs`                   | Create a run                               |
+| `GET`  | `/api/v1/runs`                   | List runs (filter: `?status=running`)      |
+| `GET`  | `/api/v1/runs/{id}`              | Run details with steps                     |
+| `POST` | `/api/v1/runs/{id}/pause`        | Pause a running run                        |
+| `POST` | `/api/v1/runs/{id}/resume`       | Resume a paused run                        |
+| `POST` | `/api/v1/runs/{id}/cancel`       | Cancel a run                               |
+| `GET`  | `/api/v1/runs/{id}/events`       | Event log                                  |
+| `GET`  | `/api/v1/runs/{id}/usage`        | Token usage and cost                       |
+| `GET`  | `/api/v1/approvals`              | List approvals (filter: `?status=pending`) |
+| `POST` | `/api/v1/approvals/{id}/approve` | Approve                                    |
+| `POST` | `/api/v1/approvals/{id}/reject`  | Reject                                     |
+
 
 ## Project Structure
 
@@ -213,16 +219,18 @@ policies:
 
 All settings are managed via environment variables (`.env` file):
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ORCHESTRATOR_ROOT_DIR` | `~/.agent_orchestrator` | Root workspace directory |
-| `DATABASE_URL` | `postgresql+asyncpg://...` | PostgreSQL connection string |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection string |
-| `DEFAULT_MODEL` | `gpt-4o-mini` | Default LLM model |
-| `OPENAI_API_KEY` | *(empty)* | OpenAI API key |
-| `ANTHROPIC_API_KEY` | *(empty)* | Anthropic (Claude) API key |
-| `OPENROUTER_API_KEY` | *(empty)* | OpenRouter API key (200+ models) |
-| `LITELLM_API_BASE` | *(empty)* | Optional: LiteLLM proxy URL |
+
+| Variable                | Default                    | Description                      |
+| ----------------------- | -------------------------- | -------------------------------- |
+| `ORCHESTRATOR_ROOT_DIR` | `~/.agent_orchestrator`    | Root workspace directory         |
+| `DATABASE_URL`          | `postgresql+asyncpg://...` | PostgreSQL connection string     |
+| `REDIS_URL`             | `redis://localhost:6379/0` | Redis connection string          |
+| `DEFAULT_MODEL`         | `gpt-4o-mini`              | Default LLM model                |
+| `OPENAI_API_KEY`        | *(empty)*                  | OpenAI API key                   |
+| `ANTHROPIC_API_KEY`     | *(empty)*                  | Anthropic (Claude) API key       |
+| `OPENROUTER_API_KEY`    | *(empty)*                  | OpenRouter API key (200+ models) |
+| `LITELLM_API_BASE`      | *(empty)*                  | Optional: LiteLLM proxy URL      |
+
 
 ### LLM Providers
 
@@ -243,11 +251,13 @@ OPENROUTER_API_KEY=sk-or-...
 
 Model names in `agent.yaml` follow LiteLLM format:
 
-| Provider | Model name example |
-|----------|-------------------|
-| OpenAI | `gpt-4o-mini`, `gpt-4o`, `o1-mini` |
-| Anthropic | `anthropic/claude-sonnet-4-20250514`, `anthropic/claude-3-5-haiku-20241022` |
-| OpenRouter | `openrouter/google/gemini-2.0-flash`, `openrouter/meta-llama/llama-3-70b` |
+
+| Provider   | Model name example                                                          |
+| ---------- | --------------------------------------------------------------------------- |
+| OpenAI     | `gpt-4o-mini`, `gpt-4o`, `o1-mini`                                          |
+| Anthropic  | `anthropic/claude-sonnet-4-20250514`, `anthropic/claude-3-5-haiku-20241022` |
+| OpenRouter | `openrouter/google/gemini-2.0-flash`, `openrouter/meta-llama/llama-3-70b`   |
+
 
 ## Running Tests
 
@@ -270,3 +280,4 @@ uv run pytest tests/ --cov=libs --cov=apps --cov-report=term-missing
 - **LiteLLM SDK** — direct calls to OpenAI, Anthropic, OpenRouter (200+ models) with cost tracking, retries, fallbacks
 - **Multi-tenant RBAC** — tenant isolation with owner/admin/operator/reviewer/viewer roles
 - **Event Sourcing** — full audit trail of every state transition, LLM call, and artifact creation
+

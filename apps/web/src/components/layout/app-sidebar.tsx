@@ -1,5 +1,5 @@
 import { NavLink } from "react-router-dom";
-import { Bot, LayoutDashboard, Play, Settings, ShieldCheck } from "lucide-react";
+import { BookOpen, Bot, Cable, LayoutDashboard, Play, Settings, ShieldCheck } from "lucide-react";
 import { useApprovals } from "@/hooks/use-approvals";
 import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -8,6 +8,8 @@ const navItems = [
   { labelKey: "nav.dashboard", icon: LayoutDashboard, path: "/" },
   { labelKey: "nav.agents", icon: Bot, path: "/agents" },
   { labelKey: "nav.runs", icon: Play, path: "/runs" },
+  { labelKey: "nav.providers", icon: Cable, path: "/providers" },
+  { labelKey: "nav.knowledge", icon: BookOpen, path: "/knowledge" },
   { labelKey: "nav.approvals", icon: ShieldCheck, path: "/approvals" },
   { labelKey: "nav.settings", icon: Settings, path: "/settings" },
 ];

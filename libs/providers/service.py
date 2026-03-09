@@ -1,0 +1,265 @@
+"""Provider registry service."""
+
+from __future__ import annotations
+
+import os
+import re
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from libs.domain.db.models import ProviderModel, ProviderModelModel
+from libs.domain.enums import HealthStatus
+
+
+def _slugify(text: str) -> str:
+    """Convert text to URL-friendly slug."""
+    slug = text.lower().strip()
+    slug = re.sub(r"[^\w\s-]", "", slug)
+    slug = re.sub(r"[\s_]+", "-", slug)
+    slug = re.sub(r"-+", "-", slug)
+    return slug.strip("-")
+
+
+class ProviderService:
+    """Service for provider CRUD, health checks, and model management."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    # ── CRUD ────────────────────────────────────────
+
+    async def create(
+        self,
+        name: str,
+        type: str,
+        *,
+        base_url: str = "",
+        auth_mode: str = "api_key",
+        api_key_ref: str = "",
+        enabled: bool = True,
+        is_default: bool = False,
+    ) -> ProviderModel:
+        """Create a new provider."""
+        provider = ProviderModel(
+            id=str(uuid.uuid4()),
+            name=name,
+            slug=_slugify(name),
+            type=type,
+            base_url=base_url,
+            auth_mode=auth_mode,
+            api_key_ref=api_key_ref,
+            enabled=enabled,
+            is_default=is_default,
+            health_status=HealthStatus.UNKNOWN,
+        )
+        if is_default:
+            await self._clear_default()
+        self.session.add(provider)
+        await self.session.commit()
+        await self.session.refresh(provider)
+        return provider
+
+    async def get(self, provider_id: str) -> ProviderModel | None:
+        """Get provider by ID."""
+        result = await self.session.execute(
+            select(ProviderModel).where(ProviderModel.id == provider_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_slug(self, slug: str) -> ProviderModel | None:
+        """Get provider by slug."""
+        result = await self.session.execute(
+            select(ProviderModel).where(ProviderModel.slug == slug)
+        )
+        return result.scalar_one_or_none()
+
+    async def list_all(self, *, enabled_only: bool = False) -> list[ProviderModel]:
+        """List all providers."""
+        stmt = select(ProviderModel).order_by(ProviderModel.created_at.desc())
+        if enabled_only:
+            stmt = stmt.where(ProviderModel.enabled == True)  # noqa: E712
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all())
+
+    async def update(
+        self,
+        provider_id: str,
+        **kwargs: str | bool | None,
+    ) -> ProviderModel | None:
+        """Update provider fields."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return None
+
+        allowed_fields = {
+            "name", "type", "base_url", "auth_mode", "api_key_ref",
+        }
+        for key, value in kwargs.items():
+            if key in allowed_fields and value is not None:
+                setattr(provider, key, value)
+        if "name" in kwargs and kwargs["name"] is not None:
+            provider.slug = _slugify(str(kwargs["name"]))
+
+        await self.session.commit()
+        await self.session.refresh(provider)
+        return provider
+
+    async def enable(self, provider_id: str) -> ProviderModel | None:
+        """Enable a provider."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return None
+        provider.enabled = True
+        await self.session.commit()
+        await self.session.refresh(provider)
+        return provider
+
+    async def disable(self, provider_id: str) -> ProviderModel | None:
+        """Disable a provider."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return None
+        provider.enabled = False
+        await self.session.commit()
+        await self.session.refresh(provider)
+        return provider
+
+    async def set_default(self, provider_id: str) -> ProviderModel | None:
+        """Set provider as default, clearing previous default."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return None
+        await self._clear_default()
+        provider.is_default = True
+        await self.session.commit()
+        await self.session.refresh(provider)
+        return provider
+
+    # ── Health Check ────────────────────────────────
+
+    async def test_connection(self, provider_id: str) -> dict:
+        """Test provider connection. Returns {ok, error?, latency_ms}."""
+        provider = await self.get(provider_id)
+        if not provider:
+            return {"ok": False, "error": "Provider not found", "latency_ms": 0}
+
+        start = datetime.now(UTC)
+        try:
+            # Resolve API key from environment variable
+            api_key = ""
+            if provider.api_key_ref:
+                api_key = os.environ.get(provider.api_key_ref, "")
+
+            if provider.auth_mode == "api_key" and not api_key:
+                raise ValueError(
+                    f"API key not found in env var: {provider.api_key_ref}"
+                )
+
+            # Try to import and call litellm for a minimal completion
+            import litellm  # noqa: F811
+
+            model_prefix = ""
+            if provider.type == "openrouter":
+                model_prefix = "openrouter/"
+            elif provider.type == "ollama":
+                model_prefix = "ollama/"
+
+            # Use a known small model or first available model
+            test_model = f"{model_prefix}gpt-3.5-turbo"
+            models = await self.list_models(provider_id)
+            if models:
+                enabled_models = [m for m in models if m.enabled]
+                if enabled_models:
+                    test_model = f"{model_prefix}{enabled_models[0].model_name}"
+
+            kwargs: dict = {
+                "model": test_model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 5,
+            }
+            if api_key:
+                kwargs["api_key"] = api_key
+            if provider.base_url:
+                kwargs["api_base"] = provider.base_url
+
+            await litellm.acompletion(**kwargs)
+
+            elapsed = int((datetime.now(UTC) - start).total_seconds() * 1000)
+            provider.health_status = HealthStatus.HEALTHY
+            provider.last_health_check_at = datetime.now(UTC)
+            provider.last_health_error = None
+            await self.session.commit()
+            return {"ok": True, "latency_ms": elapsed}
+
+        except Exception as exc:
+            elapsed = int((datetime.now(UTC) - start).total_seconds() * 1000)
+            error_msg = str(exc)
+            provider.health_status = HealthStatus.UNHEALTHY
+            provider.last_health_check_at = datetime.now(UTC)
+            provider.last_health_error = error_msg
+            await self.session.commit()
+            return {"ok": False, "error": error_msg, "latency_ms": elapsed}
+
+    # ── Models ──────────────────────────────────────
+
+    async def list_models(self, provider_id: str) -> list[ProviderModelModel]:
+        """List models for a provider."""
+        result = await self.session.execute(
+            select(ProviderModelModel)
+            .where(ProviderModelModel.provider_id == provider_id)
+            .order_by(ProviderModelModel.model_name)
+        )
+        return list(result.scalars().all())
+
+    async def sync_models(
+        self,
+        provider_id: str,
+        models: list[dict],
+    ) -> list[ProviderModelModel]:
+        """Sync models for a provider — replaces existing models with new list.
+
+        Each dict in models should have: model_name, display_name?, enabled?, is_default?
+        """
+        provider = await self.get(provider_id)
+        if not provider:
+            return []
+
+        # Delete existing models for this provider
+        existing = await self.list_models(provider_id)
+        for m in existing:
+            await self.session.delete(m)
+        await self.session.flush()
+
+        # Create new models
+        created: list[ProviderModelModel] = []
+        for model_data in models:
+            model = ProviderModelModel(
+                id=str(uuid.uuid4()),
+                provider_id=provider_id,
+                model_name=model_data["model_name"],
+                display_name=model_data.get("display_name", ""),
+                enabled=model_data.get("enabled", True),
+                is_default=model_data.get("is_default", False),
+                metadata_json=model_data.get("metadata_json", {}),
+            )
+            self.session.add(model)
+            created.append(model)
+
+        await self.session.commit()
+        # Refresh all created models
+        for m in created:
+            await self.session.refresh(m)
+        return created
+
+    # ── Private ─────────────────────────────────────
+
+    async def _clear_default(self) -> None:
+        """Clear is_default flag from all providers."""
+        await self.session.execute(
+            update(ProviderModel)
+            .where(ProviderModel.is_default == True)  # noqa: E712
+            .values(is_default=False)
+        )

@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from apps.api.routers import agents, approvals, health, runs
+from apps.api.routers import agents, approvals, filesystem, health, knowledge, permissions, providers, runs, workspaces
 
 app = FastAPI(
     title="Agent Orchestrator",
@@ -23,3 +23,8 @@ app.include_router(health.router)
 app.include_router(agents.router)
 app.include_router(runs.router)
 app.include_router(approvals.router)
+app.include_router(workspaces.router)
+app.include_router(providers.router)
+app.include_router(permissions.router)
+app.include_router(knowledge.router)
+app.include_router(filesystem.router)
