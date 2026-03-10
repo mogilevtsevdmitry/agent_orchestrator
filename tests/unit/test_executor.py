@@ -49,6 +49,7 @@ def _make_agent(
     name: str = "developer",
     policies: dict | None = None,
     max_tokens: int = 4096,
+    tool_grants: list[str] | None = None,
 ) -> MagicMock:
     from libs.domain.schemas import AgentSchema, ModelProfile
 
@@ -57,6 +58,7 @@ def _make_agent(
         capabilities=["coding"],
         model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=max_tokens),
         policies=policies or {},
+        tool_grants=tool_grants or [],
     )
 
 
@@ -488,3 +490,53 @@ def test_extract_manual_blocking_reason_from_explicit_flag() -> None:
     )
 
     assert reason == "Need human approval for publish"
+
+
+def test_is_pull_request_step_detects_markers() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    assert executor._is_pull_request_step("Create Pull Request with README changes") is True
+    assert executor._is_pull_request_step("создай pull request в репозиторий") is True
+    assert executor._is_pull_request_step("Проверь тесты и верни JSON") is False
+
+
+def test_extract_github_repo_ref_parses_https_url() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    repo_ref = executor._extract_github_repo_ref(
+        "необходимо создать readme для https://github.com/mogilevtsevdmitry/desert-cat-runner-v3"
+    )
+
+    assert repo_ref == ("mogilevtsevdmitry", "desert-cat-runner-v3")
+
+
+@pytest.mark.asyncio
+async def test_execute_run_pr_step_fails_without_github_connection(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    run.user_task = (
+        "нужно создать README и pull request в "
+        "https://github.com/mogilevtsevdmitry/desert-cat-runner-v3"
+    )
+    step = _make_step(instruction="Подготовь описание и создай Pull Request")
+    agents = {
+        "developer": _make_agent(
+            tool_grants=["github.repo.read", "github.pr.create"],
+        )
+    }
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(executor, "_get_latest_github_connection", AsyncMock(return_value=None)),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert "No connected GitHub account found" in (step.error or "")

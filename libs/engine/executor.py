@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from sqlalchemy import select
 
 from libs.billing.budget import BudgetAlertLevel, BudgetGuard
@@ -15,6 +17,7 @@ from libs.domain.db.models import (
     ApprovalModel,
     ArtifactModel,
     EventModel,
+    GitHubConnectionModel,
     LedgerEventModel,
     LogEventModel,
     PipelineNodeExecutionModel,
@@ -706,11 +709,85 @@ class SequentialExecutor:
                 )
                 raise ExecutionError("Run budget exceeded")
 
+        step_output = self._extract_agent_output_payload(response.content)
+        try:
+            github_pr = await self._maybe_execute_github_pr_step(
+                run=run,
+                step_model=step_model,
+                agent=agent,
+                llm_content=response.content,
+                prior_outputs=prior_outputs,
+            )
+        except ExecutionError as exc:
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error=str(exc),
+            )
+            raise
+        if github_pr:
+            step_output.update(github_pr)
+
         step_model.status = StepStatus.COMPLETED
-        step_model.output_data = self._extract_agent_output_payload(response.content)  # type: ignore[assignment]
+        step_model.output_data = step_output  # type: ignore[assignment]
         step_model.completed_at = datetime.now(UTC)
         emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
         return response.content
+
+    async def _maybe_execute_github_pr_step(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agent: AgentSchema,
+        llm_content: str,
+        prior_outputs: list[str],
+    ) -> dict[str, Any] | None:
+        if not self._is_pull_request_step(step_model.instruction):
+            return None
+
+        if not self._has_tool_grant(agent, "github.pr.create"):
+            raise ExecutionError(
+                f"Agent '{agent.name}' has no permission 'github.pr.create' required for PR creation"
+            )
+        if not self._has_tool_grant(agent, "github.repo.read"):
+            raise ExecutionError(
+                f"Agent '{agent.name}' has no permission 'github.repo.read' required for repository access"
+            )
+
+        connection = await self._get_latest_github_connection()
+        if not connection:
+            raise ExecutionError("No connected GitHub account found. Connect GitHub in Settings first.")
+        if not self._has_repo_scope(connection.scope):
+            raise ExecutionError(
+                "Connected GitHub account token has insufficient scope. Reconnect with 'repo' scope."
+            )
+
+        repo_ref = self._extract_github_repo_ref(run.user_task, step_model.instruction, llm_content, *prior_outputs)
+        if not repo_ref:
+            raise ExecutionError("Cannot detect GitHub repository URL in task/instruction.")
+        owner, repo = repo_ref
+
+        readme_content = self._extract_readme_content(llm_content, prior_outputs)
+        if not readme_content:
+            raise ExecutionError(
+                "Cannot create README.md content for Pull Request. Return markdown README in agent output."
+            )
+
+        pr_title = self._build_pr_title(run.user_task)
+        pr_body = self._build_pr_body(llm_content)
+        branch_name = self._build_pr_branch_name(run.id, step_model.order)
+
+        return await self._create_github_pr(
+            connection=connection,
+            owner=owner,
+            repo=repo,
+            branch_name=branch_name,
+            readme_content=readme_content,
+            pr_title=pr_title,
+            pr_body=pr_body,
+        )
 
     def _resolve_step_max_tokens(self, agent: AgentSchema) -> int:
         # Defensive cap to prevent provider-side hard failures for oversized completions.
@@ -988,6 +1065,266 @@ class SequentialExecutor:
         if isinstance(data, dict):
             return data
         return None
+
+    def _is_pull_request_step(self, instruction: str) -> bool:
+        text = (instruction or "").strip().lower()
+        if not text:
+            return False
+        markers = (
+            "pull request",
+            "pull-request",
+            "create pr",
+            "open pr",
+            "создай pull request",
+            "создать pull request",
+            "открой pull request",
+            "создай pr",
+            "создать pr",
+        )
+        return any(marker in text for marker in markers)
+
+    def _has_tool_grant(self, agent: AgentSchema, permission: str) -> bool:
+        grants = set(agent.tool_grants or [])
+        return permission in grants
+
+    async def _get_latest_github_connection(self) -> GitHubConnectionModel | None:
+        result = await self.session.execute(
+            select(GitHubConnectionModel).order_by(
+                GitHubConnectionModel.updated_at.desc(),
+                GitHubConnectionModel.created_at.desc(),
+            )
+        )
+        return result.scalars().first()
+
+    def _has_repo_scope(self, scope: str) -> bool:
+        if not scope:
+            return False
+        scope_values = {item.strip().lower() for item in scope.replace(",", " ").split() if item.strip()}
+        return bool({"repo", "public_repo"} & scope_values)
+
+    def _extract_github_repo_ref(self, *texts: str) -> tuple[str, str] | None:
+        patterns = (
+            r"github\.com[:/](?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)",
+            r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)",
+        )
+        for text in texts:
+            if not isinstance(text, str) or not text:
+                continue
+            for pattern in patterns:
+                match = re.search(pattern, text)
+                if not match:
+                    continue
+                owner = str(match.group("owner")).strip()
+                repo = str(match.group("repo")).strip()
+                if repo.endswith(".git"):
+                    repo = repo[:-4]
+                if owner and repo:
+                    return owner, repo
+        return None
+
+    def _extract_readme_content(self, llm_content: str, prior_outputs: list[str]) -> str | None:
+        candidates = [llm_content, *reversed(prior_outputs)]
+        for text in candidates:
+            content = self._extract_markdown_from_text(text)
+            if content:
+                return content
+        return None
+
+    def _extract_markdown_from_text(self, text: str) -> str | None:
+        raw = (text or "").strip()
+        if not raw:
+            return None
+
+        parsed = self._parse_json_object(raw)
+        if isinstance(parsed, dict):
+            for key in ("readme_md", "readme_markdown", "readme", "markdown"):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+
+        blocks = re.findall(r"```(?:markdown|md)?\s*([\s\S]*?)```", raw, flags=re.IGNORECASE)
+        for block in blocks:
+            candidate = block.strip()
+            if candidate.startswith("#"):
+                return candidate
+
+        if raw.startswith("#"):
+            return raw
+        return None
+
+    def _build_pr_title(self, run_task: str) -> str:
+        task = (run_task or "").strip()
+        if not task:
+            return "Add README.md"
+        short = task.splitlines()[0][:120].strip()
+        return f"Add README.md: {short}" if short else "Add README.md"
+
+    def _build_pr_body(self, llm_content: str) -> str:
+        cleaned = (llm_content or "").strip()
+        if not cleaned:
+            return "Automated Pull Request created by Agent Orchestrator."
+        if len(cleaned) > 6000:
+            cleaned = f"{cleaned[:6000]}\n\n...[truncated]"
+        return cleaned
+
+    def _build_pr_branch_name(self, run_id: str, step_order: int) -> str:
+        run_short = (run_id or "run").replace("-", "")[:12]
+        return f"ao/{run_short}-step-{max(step_order, 0)}"
+
+    async def _create_github_pr(
+        self,
+        *,
+        connection: GitHubConnectionModel,
+        owner: str,
+        repo: str,
+        branch_name: str,
+        readme_content: str,
+        pr_title: str,
+        pr_body: str,
+    ) -> dict[str, Any]:
+        headers = {
+            "Authorization": f"Bearer {connection.access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agent-orchestrator",
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            repo_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}",
+                headers=headers,
+            )
+            repo_payload = self._ensure_github_success(repo_response)
+            default_branch = str(repo_payload.get("default_branch") or "main")
+
+            base_ref_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/git/ref/heads/{default_branch}",
+                headers=headers,
+            )
+            base_ref_payload = self._ensure_github_success(base_ref_response)
+            base_sha = (
+                (base_ref_payload.get("object") or {}).get("sha")
+                if isinstance(base_ref_payload.get("object"), dict)
+                else None
+            )
+            if not isinstance(base_sha, str) or not base_sha:
+                raise ExecutionError("GitHub API returned empty base commit SHA for default branch")
+
+            create_ref_response = await client.post(
+                f"https://api.github.com/repos/{owner}/{repo}/git/refs",
+                headers=headers,
+                json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            )
+            if create_ref_response.status_code not in (201, 422):
+                self._ensure_github_success(create_ref_response)
+
+            readme_sha: str | None = None
+            existing_readme_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/contents/README.md",
+                headers=headers,
+                params={"ref": branch_name},
+            )
+            if existing_readme_response.status_code == 200:
+                existing_payload = self._ensure_github_success(existing_readme_response)
+                raw_sha = existing_payload.get("sha")
+                if isinstance(raw_sha, str) and raw_sha:
+                    readme_sha = raw_sha
+            elif existing_readme_response.status_code != 404:
+                self._ensure_github_success(existing_readme_response)
+
+            commit_payload: dict[str, Any] = {
+                "message": "docs: add/update README.md via Agent Orchestrator",
+                "content": base64.b64encode(readme_content.encode("utf-8")).decode("ascii"),
+                "branch": branch_name,
+            }
+            if readme_sha:
+                commit_payload["sha"] = readme_sha
+
+            put_readme_response = await client.put(
+                f"https://api.github.com/repos/{owner}/{repo}/contents/README.md",
+                headers=headers,
+                json=commit_payload,
+            )
+            self._ensure_github_success(put_readme_response)
+
+            pr_response = await client.post(
+                f"https://api.github.com/repos/{owner}/{repo}/pulls",
+                headers=headers,
+                json={
+                    "title": pr_title,
+                    "head": branch_name,
+                    "base": default_branch,
+                    "body": pr_body,
+                    "maintainer_can_modify": True,
+                },
+            )
+            if pr_response.status_code == 201:
+                pr_payload = self._ensure_github_success(pr_response)
+                return {
+                    "pr_created": True,
+                    "pr_url": pr_payload.get("html_url", ""),
+                    "pr_number": pr_payload.get("number"),
+                    "branch_name": branch_name,
+                    "repository": f"{owner}/{repo}",
+                }
+
+            if pr_response.status_code == 422:
+                existing_pr = await self._find_existing_pull_request(
+                    client=client,
+                    headers=headers,
+                    owner=owner,
+                    repo=repo,
+                    branch_name=branch_name,
+                    base_branch=default_branch,
+                )
+                if existing_pr:
+                    return {
+                        "pr_created": True,
+                        "pr_url": existing_pr.get("html_url", ""),
+                        "pr_number": existing_pr.get("number"),
+                        "branch_name": branch_name,
+                        "repository": f"{owner}/{repo}",
+                        "pr_reused": True,
+                    }
+
+            self._ensure_github_success(pr_response)
+        raise ExecutionError("GitHub PR creation failed for unknown reason")
+
+    async def _find_existing_pull_request(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        owner: str,
+        repo: str,
+        branch_name: str,
+        base_branch: str,
+    ) -> dict[str, Any] | None:
+        response = await client.get(
+            f"https://api.github.com/repos/{owner}/{repo}/pulls",
+            headers=headers,
+            params={"state": "open", "head": f"{owner}:{branch_name}", "base": base_branch},
+        )
+        payload = self._ensure_github_success(response)
+        if isinstance(payload, list) and payload:
+            first = payload[0]
+            if isinstance(first, dict):
+                return first
+        return None
+
+    def _ensure_github_success(self, response: httpx.Response) -> Any:
+        if response.status_code < 400:
+            return response.json()
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        message = None
+        if isinstance(payload, dict):
+            message = payload.get("message")
+        if not message:
+            message = response.text.strip() or "Unknown error"
+        raise ExecutionError(f"GitHub API error ({response.status_code}): {message}")
 
     def _get_graph_runtime_current_node(self, run: RunModel) -> str | None:
         if not isinstance(run.config, dict):
