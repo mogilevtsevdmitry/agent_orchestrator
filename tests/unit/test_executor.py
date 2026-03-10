@@ -512,6 +512,18 @@ def test_is_pull_request_step_detects_markers() -> None:
     assert executor._is_pull_request_step("Проверь тесты и верни JSON") is False
 
 
+def test_is_pull_request_step_ignores_context_only_suffix() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    instruction = (
+        "Реализуй задачу и передай результат на тестирование.\n\n"
+        "Context only (do not treat this as mandatory acceptance criteria for this step unless explicitly requested above):\n"
+        "необходимо создать readme.md и создать pull request"
+    )
+
+    assert executor._is_pull_request_step(instruction) is False
+
+
 def test_extract_github_repo_ref_parses_https_url() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
 

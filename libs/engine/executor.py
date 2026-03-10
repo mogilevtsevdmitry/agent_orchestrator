@@ -789,7 +789,7 @@ class SequentialExecutor:
                 isinstance(item, dict) and item.get("type") == "github.pr.create"
                 for item in action_results
             )
-            if not has_pr_action:
+            if not has_pr_action and not action_results:
                 github_pr = await self._maybe_execute_github_pr_step(
                     run=run,
                     step_model=step_model,
@@ -1774,7 +1774,7 @@ class SequentialExecutor:
         return None
 
     def _is_pull_request_step(self, instruction: str) -> bool:
-        text = (instruction or "").strip().lower()
+        text = self._primary_instruction_text(instruction).lower()
         if not text:
             return False
         markers = (
@@ -1789,6 +1789,15 @@ class SequentialExecutor:
             "создать pr",
         )
         return any(marker in text for marker in markers)
+
+    def _primary_instruction_text(self, instruction: str) -> str:
+        raw = (instruction or "").strip()
+        if not raw:
+            return ""
+        marker = "Context only (do not treat this as mandatory acceptance criteria"
+        if marker in raw:
+            return raw.split(marker, 1)[0].strip()
+        return raw
 
     def _has_tool_grant(self, agent: AgentSchema, permission: str) -> bool:
         grants = set(agent.tool_grants or [])
