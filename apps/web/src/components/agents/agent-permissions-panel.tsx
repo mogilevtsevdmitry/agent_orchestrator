@@ -70,6 +70,12 @@ const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     group: "system",
   },
   {
+    id: "github.repo.read",
+    labelKey: "agentDetail.permissionsGithubRepoReadLabel",
+    descriptionKey: "agentDetail.permissionsGithubRepoReadDescription",
+    group: "github",
+  },
+  {
     id: "github.pr.create",
     labelKey: "agentDetail.permissionsGithubPrCreateLabel",
     descriptionKey: "agentDetail.permissionsGithubPrCreateDescription",
