@@ -1426,7 +1426,9 @@ class SequentialExecutor:
         connection = await self._get_latest_github_connection()
         if not connection:
             raise ExecutionError("No connected GitHub account found. Connect GitHub in Settings first.")
-        if not self._has_repo_scope(connection.scope):
+        # Scope can be missing for some OAuth responses; in that case
+        # rely on real GitHub API authorization errors instead of blocking early.
+        if connection.scope and not self._has_repo_scope(connection.scope):
             raise ExecutionError("Connected GitHub account token has insufficient repo scope.")
         return connection
 
@@ -1803,7 +1805,7 @@ class SequentialExecutor:
 
     def _has_repo_scope(self, scope: str) -> bool:
         if not scope:
-            return False
+            return True
         scope_values = {item.strip().lower() for item in scope.replace(",", " ").split() if item.strip()}
         return bool({"repo", "public_repo"} & scope_values)
 

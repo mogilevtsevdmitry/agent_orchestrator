@@ -522,6 +522,14 @@ def test_extract_github_repo_ref_parses_https_url() -> None:
     assert repo_ref == ("mogilevtsevdmitry", "desert-cat-runner-v3")
 
 
+def test_has_repo_scope_treats_empty_as_unknown_but_allowed() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    assert executor._has_repo_scope("") is True
+    assert executor._has_repo_scope("read:user") is False
+    assert executor._has_repo_scope("repo, read:user") is True
+
+
 def test_extract_declared_actions_from_json_payload() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     step_output = {
