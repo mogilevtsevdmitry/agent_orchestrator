@@ -514,6 +514,13 @@ class SequentialExecutor:
 
             except ExecutionError as exc:
                 if node_type == "agent":
+                    if StepStatus(step_model.status) != StepStatus.FAILED:
+                        self._mark_step_failed(
+                            step_model=step_model,
+                            run_id=run_id,
+                            emitter=emitter,
+                            error=str(exc),
+                        )
                     node_status = StepStatus.FAILED
                     transition_candidates = ["on_failure", "fallback"]
                     transition_reason = "failure"
@@ -751,19 +758,19 @@ class SequentialExecutor:
                 )
                 raise ExecutionError("Run budget exceeded")
 
-        step_output = self._extract_agent_output_payload(response.content)
-        action_results = await self._execute_declared_actions(
-            run=run,
-            step_model=step_model,
-            agent=agent,
-            step_output=step_output,
-            llm_content=response.content,
-            prior_outputs=prior_outputs,
-        )
-        if action_results:
-            step_output["action_results"] = action_results
-
         try:
+            step_output = self._extract_agent_output_payload(response.content)
+            action_results = await self._execute_declared_actions(
+                run=run,
+                step_model=step_model,
+                agent=agent,
+                step_output=step_output,
+                llm_content=response.content,
+                prior_outputs=prior_outputs,
+            )
+            if action_results:
+                step_output["action_results"] = action_results
+
             github_pr = None
             has_pr_action = any(
                 isinstance(item, dict) and item.get("type") == "github.pr.create"

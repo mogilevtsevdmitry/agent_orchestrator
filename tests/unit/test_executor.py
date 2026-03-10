@@ -572,3 +572,32 @@ async def test_execute_run_pr_step_fails_without_github_connection(
     assert run.status == RunStatus.FAILED
     assert step.status == StepStatus.FAILED
     assert "No connected GitHub account found" in (step.error or "")
+
+
+@pytest.mark.asyncio
+async def test_execute_run_marks_step_failed_when_declared_action_errors(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    run.user_task = "simple task"
+    step = _make_step(instruction="Выполни задачу")
+    llm_service.complete = AsyncMock(
+        return_value=_make_llm_response(
+            '{"summary":"x","actions":[{"type":"github.repo.read","repository":"owner/repo"}]}'
+        )
+    )
+    agents = {"developer": _make_agent(tool_grants=[])}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert "has no permission" in (step.error or "")
