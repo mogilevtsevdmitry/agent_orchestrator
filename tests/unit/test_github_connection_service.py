@@ -126,3 +126,44 @@ async def test_exchange_code_updates_existing_connection(db_session, monkeypatch
     assert first.id == second.id
     assert second.access_token == "token-2"
     assert second.scope == "repo read:user"
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_resolves_scope_from_api_when_missing_in_token(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        database_url="sqlite+aiosqlite://",
+        github_client_id="client-123",
+        github_client_secret="secret-123",
+    )
+    service = GitHubConnectionService(db_session, settings)
+
+    async def fake_exchange(*, code: str, redirect_uri: str | None):
+        assert code == "oauth-code"
+        assert redirect_uri is None
+        return {"access_token": "token-1", "token_type": "bearer", "scope": ""}
+
+    async def fake_user(_access_token: str):
+        return {
+            "id": 303,
+            "login": "scope-fallback",
+            "name": "Scope Fallback",
+            "avatar_url": "",
+            "html_url": "https://github.com/scope-fallback",
+            "type": "User",
+            "site_admin": False,
+        }
+
+    async def fake_scopes(_access_token: str):
+        return "repo, read:user"
+
+    monkeypatch.setattr(service, "_exchange_code_for_token", fake_exchange)
+    monkeypatch.setattr(service, "_fetch_authenticated_user", fake_user)
+    monkeypatch.setattr(service, "_fetch_token_scopes", fake_scopes)
+
+    connection = await service.exchange_code(code="oauth-code")
+
+    assert connection.login == "scope-fallback"
+    assert connection.scope == "repo, read:user"

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from libs.domain.config import Settings
 from libs.domain.db.models import GitHubConnectionModel
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from libs.domain.config import Settings
 
 
 class GitHubConnectionService:
@@ -75,6 +78,9 @@ class GitHubConnectionService:
             raise ValueError(f"GitHub token exchange failed: {error_hint}")
 
         user = await self._fetch_authenticated_user(access_token)
+        resolved_scope = str(token_data.get("scope") or "").strip()
+        if not resolved_scope:
+            resolved_scope = await self._fetch_token_scopes(access_token)
         github_user_id = int(user.get("id"))
         login = str(user.get("login", "")).strip()
         if not login:
@@ -91,7 +97,7 @@ class GitHubConnectionService:
             existing.html_url = str(user.get("html_url") or "")
             existing.access_token = access_token
             existing.token_type = str(token_data.get("token_type") or "bearer")
-            existing.scope = str(token_data.get("scope") or "")
+            existing.scope = resolved_scope
             existing.metadata_json = {
                 "github_response": {
                     "type": user.get("type"),
@@ -111,7 +117,7 @@ class GitHubConnectionService:
             html_url=str(user.get("html_url") or ""),
             access_token=access_token,
             token_type=str(token_data.get("token_type") or "bearer"),
-            scope=str(token_data.get("scope") or ""),
+            scope=resolved_scope,
             metadata_json={
                 "github_response": {
                     "type": user.get("type"),
@@ -237,6 +243,27 @@ class GitHubConnectionService:
         if not isinstance(data, dict):
             raise ValueError("GitHub user profile returned invalid response")
         return data
+
+    async def _fetch_token_scopes(self, access_token: str) -> str:
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agent-orchestrator",
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.get(
+                    "https://api.github.com/user",
+                    headers=headers,
+                )
+            if response.status_code >= 400:
+                return ""
+            raw_scopes = response.headers.get("X-OAuth-Scopes", "")
+            return str(raw_scopes).strip()
+        except Exception:
+            return ""
 
     async def _get_by_github_user_id(self, github_user_id: int) -> GitHubConnectionModel | None:
         result = await self.session.execute(
