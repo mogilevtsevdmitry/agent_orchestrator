@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from libs.domain.schemas import AgentSchema, ModelProfile, StepSchema
 from libs.engine.context_builder import ContextBuilder
 
 
-def _make_agent(*, system_prompt: str = "", root_path: str = "") -> AgentSchema:
+def _make_agent(
+    *,
+    system_prompt: str = "",
+    root_path: str = "",
+    tool_grants: list[str] | None = None,
+) -> AgentSchema:
     return AgentSchema(
         name="agent",
         model_profile=ModelProfile(),
         system_prompt=system_prompt,
         root_path=root_path,
+        tool_grants=tool_grants or [],
     )
 
 
-def test_uses_db_system_prompt_first(tmp_path: Path) -> None:
+def test_uses_db_system_prompt_first(tmp_path) -> None:
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     (agent_dir / "system_prompt.md").write_text("Prompt from file")
@@ -30,7 +34,7 @@ def test_uses_db_system_prompt_first(tmp_path: Path) -> None:
     assert messages[0].content == "Prompt from db"
 
 
-def test_falls_back_to_file_system_prompt(tmp_path: Path) -> None:
+def test_falls_back_to_file_system_prompt(tmp_path) -> None:
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     (agent_dir / "system_prompt.md").write_text("Prompt from file")
@@ -41,3 +45,13 @@ def test_falls_back_to_file_system_prompt(tmp_path: Path) -> None:
     messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
     assert messages[0].role == "system"
     assert messages[0].content == "Prompt from file"
+
+
+def test_includes_action_contract_when_tool_grants_present() -> None:
+    agent = _make_agent(tool_grants=["github.pr.create", "github.repo.read"])
+    step = StepSchema(run_id="run-1", instruction="Create PR")
+
+    messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
+
+    assert any("actions" in message.content for message in messages)
+    assert any("github.pr.create" in message.content for message in messages)

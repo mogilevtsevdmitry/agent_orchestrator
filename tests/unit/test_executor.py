@@ -510,6 +510,38 @@ def test_extract_github_repo_ref_parses_https_url() -> None:
     assert repo_ref == ("mogilevtsevdmitry", "desert-cat-runner-v3")
 
 
+def test_extract_declared_actions_from_json_payload() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    step_output = {
+        "summary": "done",
+        "actions": [
+            {"type": "system.file.read", "path": "README.md"},
+            {"type": "github.repo.read", "repository": "owner/repo"},
+        ],
+    }
+
+    actions = executor._extract_declared_actions(step_output, llm_content="")
+
+    assert len(actions) == 2
+    assert actions[0]["type"] == "system.file.read"
+    assert actions[1]["type"] == "github.repo.read"
+
+
+def test_ensure_action_permission_supports_alias_grants() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(tool_grants=["system.read"])
+
+    executor._ensure_action_permission(agent, "system.file.read")
+
+
+def test_ensure_action_permission_raises_when_missing_grant() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(tool_grants=["system.read"])
+
+    with pytest.raises(ExecutionError):
+        executor._ensure_action_permission(agent, "github.repo.read")
+
+
 @pytest.mark.asyncio
 async def test_execute_run_pr_step_fails_without_github_connection(
     session: AsyncMock,

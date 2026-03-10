@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from libs.domain.schemas import AgentSchema, StepSchema
 from libs.registry.loader import load_system_prompt
 from libs.runtime.llm_models import LLMMessage
+
+if TYPE_CHECKING:
+    from libs.domain.schemas import AgentSchema, StepSchema
 
 
 class ContextBuilder:
@@ -49,6 +52,15 @@ class ContextBuilder:
         # Task instruction
         messages.append(LLMMessage(role="user", content=step.instruction))
 
+        action_contract = self._build_action_contract(agent)
+        if action_contract:
+            messages.append(
+                LLMMessage(
+                    role="user",
+                    content=action_contract,
+                )
+            )
+
         return messages
 
     @staticmethod
@@ -58,3 +70,69 @@ class ContextBuilder:
         if agent.root_path:
             return load_system_prompt(Path(agent.root_path))
         return ""
+
+    @staticmethod
+    def _build_action_contract(agent: AgentSchema) -> str:
+        grants = set(agent.tool_grants or [])
+        available_actions: list[str] = []
+
+        if {"system.read", "system.file_read"} & grants:
+            available_actions.append(
+                '- `{"type":"system.file.read","path":"relative/path.txt"}`'
+            )
+        if {"system.edit", "system.file_write"} & grants:
+            available_actions.append(
+                '- `{"type":"system.file.write","path":"relative/path.txt","content":"..."}`'
+            )
+        if "system.shell" in grants:
+            available_actions.append(
+                '- `{"type":"system.shell.run","command":"npm test","cwd":"."}`'
+            )
+        if "system.network" in grants:
+            available_actions.append(
+                '- `{"type":"system.network.fetch","url":"https://example.com","method":"GET"}`'
+            )
+        if "github.repo.read" in grants:
+            available_actions.append(
+                '- `{"type":"github.repo.read","repository":"owner/repo"}`'
+            )
+        if "github.repo.create" in grants:
+            available_actions.append(
+                '- `{"type":"github.repo.create","name":"new-repo","private":true}`'
+            )
+        if "github.pr.create" in grants:
+            available_actions.append(
+                '- `{"type":"github.pr.create","repository":"owner/repo","title":"...","body":"...","readme_content":"# README"}`'
+            )
+        if "github.pr.comment" in grants:
+            available_actions.append(
+                '- `{"type":"github.pr.comment","repository":"owner/repo","pr_number":123,"body":"..."}`'
+            )
+        if "github.workflow.run" in grants:
+            available_actions.append(
+                '- `{"type":"github.workflow.run","repository":"owner/repo","workflow_id":"ci.yml","ref":"main","inputs":{}}`'
+            )
+        if "platform.runs.view" in grants:
+            available_actions.append('- `{"type":"platform.runs.view","limit":20}`')
+        if "platform.logs.view" in grants:
+            available_actions.append('- `{"type":"platform.logs.view","run_id":"<run-id>","limit":50}`')
+        if "platform.artifacts.view" in grants:
+            available_actions.append(
+                '- `{"type":"platform.artifacts.view","run_id":"<run-id>","limit":50}`'
+            )
+        if "platform.approvals.handle" in grants:
+            available_actions.append(
+                '- `{"type":"platform.approvals.handle","approval_id":"<id>","decision":"approve|reject","comment":"..."}`'
+            )
+
+        if not available_actions:
+            return ""
+
+        return (
+            "If real side effects are required, return STRICT JSON object with optional "
+            "`actions` array. Example:\n"
+            "{\"summary\":\"...\",\"actions\":[...]}\n"
+            "Allowed action objects for this agent:\n"
+            + "\n".join(available_actions)
+            + "\nDo not claim external action success in plain text without a matching action."
+        )

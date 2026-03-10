@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
 from collections import defaultdict
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -24,6 +26,7 @@ from libs.domain.db.models import (
     PipelineTransitionHistoryModel,
     RunModel,
     StepModel,
+    WorkspaceModel,
 )
 from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus, StepType
 from libs.domain.schemas import AgentSchema, StepSchema
@@ -710,14 +713,31 @@ class SequentialExecutor:
                 raise ExecutionError("Run budget exceeded")
 
         step_output = self._extract_agent_output_payload(response.content)
+        action_results = await self._execute_declared_actions(
+            run=run,
+            step_model=step_model,
+            agent=agent,
+            step_output=step_output,
+            llm_content=response.content,
+            prior_outputs=prior_outputs,
+        )
+        if action_results:
+            step_output["action_results"] = action_results
+
         try:
-            github_pr = await self._maybe_execute_github_pr_step(
-                run=run,
-                step_model=step_model,
-                agent=agent,
-                llm_content=response.content,
-                prior_outputs=prior_outputs,
+            github_pr = None
+            has_pr_action = any(
+                isinstance(item, dict) and item.get("type") == "github.pr.create"
+                for item in action_results
             )
+            if not has_pr_action:
+                github_pr = await self._maybe_execute_github_pr_step(
+                    run=run,
+                    step_model=step_model,
+                    agent=agent,
+                    llm_content=response.content,
+                    prior_outputs=prior_outputs,
+                )
         except ExecutionError as exc:
             self._mark_step_failed(
                 step_model=step_model,
@@ -734,6 +754,145 @@ class SequentialExecutor:
         step_model.completed_at = datetime.now(UTC)
         emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
         return response.content
+
+    async def _execute_declared_actions(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agent: AgentSchema,
+        step_output: dict[str, Any],
+        llm_content: str,
+        prior_outputs: list[str],
+    ) -> list[dict[str, Any]]:
+        actions = self._extract_declared_actions(step_output, llm_content)
+        if not actions:
+            return []
+
+        results: list[dict[str, Any]] = []
+        for index, action in enumerate(actions):
+            action_type = self._normalize_action_type(action)
+            if not action_type:
+                raise ExecutionError(f"Action #{index + 1} has no valid 'type'")
+            self._ensure_action_permission(agent, action_type)
+            result = await self._execute_single_action(
+                run=run,
+                step_model=step_model,
+                action=action,
+                action_type=action_type,
+                llm_content=llm_content,
+                prior_outputs=prior_outputs,
+            )
+            results.append({"type": action_type, **result})
+        return results
+
+    def _extract_declared_actions(self, step_output: dict[str, Any], llm_content: str) -> list[dict[str, Any]]:
+        raw_actions = step_output.get("actions")
+        if isinstance(raw_actions, list):
+            normalized = [item for item in raw_actions if isinstance(item, dict)]
+            if normalized:
+                return normalized
+
+        parsed = self._parse_json_object(llm_content)
+        if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
+            return [item for item in parsed["actions"] if isinstance(item, dict)]
+        return []
+
+    def _normalize_action_type(self, action: dict[str, Any]) -> str:
+        raw_type = action.get("type") or action.get("action")
+        if not isinstance(raw_type, str):
+            return ""
+        normalized = raw_type.strip().lower().replace("_", ".")
+        aliases = {
+            "system.file.read": "system.file.read",
+            "system.file.write": "system.file.write",
+            "system.file.readall": "system.file.read",
+            "system.file.writeall": "system.file.write",
+            "github.repo.read": "github.repo.read",
+            "github.pr.create": "github.pr.create",
+            "github.pr.comment": "github.pr.comment",
+            "github.repo.create": "github.repo.create",
+            "github.workflow.run": "github.workflow.run",
+            "platform.runs.view": "platform.runs.view",
+            "platform.logs.view": "platform.logs.view",
+            "platform.artifacts.view": "platform.artifacts.view",
+            "platform.approvals.handle": "platform.approvals.handle",
+            "system.shell.run": "system.shell.run",
+            "system.network.fetch": "system.network.fetch",
+        }
+        return aliases.get(normalized, normalized)
+
+    def _ensure_action_permission(self, agent: AgentSchema, action_type: str) -> None:
+        grants = set(agent.tool_grants or [])
+        required_any = {
+            "system.file.read": [{"system.file_read", "system.read"}],
+            "system.file.write": [{"system.file_write", "system.edit"}],
+            "system.shell.run": [{"system.shell"}],
+            "system.network.fetch": [{"system.network"}],
+            "github.repo.read": [{"github.repo.read"}],
+            "github.pr.create": [{"github.pr.create"}],
+            "github.pr.comment": [{"github.pr.comment"}],
+            "github.repo.create": [{"github.repo.create"}],
+            "github.workflow.run": [{"github.workflow.run"}],
+            "platform.runs.view": [{"platform.runs.view"}],
+            "platform.logs.view": [{"platform.logs.view"}],
+            "platform.artifacts.view": [{"platform.artifacts.view"}],
+            "platform.approvals.handle": [{"platform.approvals.handle"}],
+        }.get(action_type)
+        if required_any is None:
+            raise ExecutionError(f"Unsupported action type '{action_type}'")
+        for options in required_any:
+            if options & grants:
+                return
+        required = " or ".join(sorted(next(iter(required_any), set())))
+        raise ExecutionError(
+            f"Agent '{agent.name}' has no permission for action '{action_type}'. Required: {required}"
+        )
+
+    async def _execute_single_action(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        action: dict[str, Any],
+        action_type: str,
+        llm_content: str,
+        prior_outputs: list[str],
+    ) -> dict[str, Any]:
+        if action_type == "github.repo.read":
+            return await self._action_github_repo_read(run=run, action=action)
+        if action_type == "github.repo.create":
+            return await self._action_github_repo_create(action=action)
+        if action_type == "github.pr.comment":
+            return await self._action_github_pr_comment(run=run, action=action)
+        if action_type == "github.workflow.run":
+            return await self._action_github_workflow_run(run=run, action=action)
+        if action_type == "github.pr.create":
+            return await self._action_github_pr_create(
+                run=run,
+                step_model=step_model,
+                action=action,
+                llm_content=llm_content,
+                prior_outputs=prior_outputs,
+            )
+        if action_type == "system.file.read":
+            return await self._action_system_file_read(run=run, action=action)
+        if action_type == "system.file.write":
+            return await self._action_system_file_write(run=run, action=action)
+        if action_type == "system.shell.run":
+            return await self._action_system_shell_run(run=run, action=action)
+        if action_type == "system.network.fetch":
+            return await self._action_system_network_fetch(action=action)
+        if action_type == "platform.runs.view":
+            return await self._action_platform_runs_view(run=run, action=action)
+        if action_type == "platform.logs.view":
+            return await self._action_platform_logs_view(run=run, action=action)
+        if action_type == "platform.artifacts.view":
+            return await self._action_platform_artifacts_view(run=run, action=action)
+        if action_type == "platform.approvals.handle":
+            return await self._action_platform_approvals_handle(action=action)
+
+        raise ExecutionError(f"Unsupported action type '{action_type}'")
 
     async def _maybe_execute_github_pr_step(
         self,
@@ -788,6 +947,475 @@ class SequentialExecutor:
             pr_title=pr_title,
             pr_body=pr_body,
         )
+
+    async def _action_github_repo_read(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(
+            run=run,
+            action=action,
+        )
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}",
+                headers=headers,
+            )
+        payload = self._ensure_github_success(response)
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "default_branch": payload.get("default_branch", ""),
+            "private": bool(payload.get("private", False)),
+            "html_url": payload.get("html_url", ""),
+        }
+
+    async def _action_github_repo_create(self, *, action: dict[str, Any]) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        name = str(action.get("name", "")).strip()
+        if not name:
+            raise ExecutionError("Action 'github.repo.create' requires field 'name'")
+        private = bool(action.get("private", True))
+        description = str(action.get("description", "")).strip()
+        auto_init = bool(action.get("auto_init", True))
+
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                "https://api.github.com/user/repos",
+                headers=headers,
+                json={
+                    "name": name,
+                    "description": description,
+                    "private": private,
+                    "auto_init": auto_init,
+                },
+            )
+        payload = self._ensure_github_success(response)
+        return {
+            "success": True,
+            "repository": payload.get("full_name", ""),
+            "html_url": payload.get("html_url", ""),
+        }
+
+    async def _action_github_pr_comment(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(
+            run=run,
+            action=action,
+        )
+        pr_number_raw = action.get("pr_number")
+        if pr_number_raw is None:
+            pr_number_raw = action.get("number")
+        try:
+            pr_number = int(pr_number_raw)
+        except (TypeError, ValueError):
+            raise ExecutionError("Action 'github.pr.comment' requires numeric field 'pr_number'") from None
+        body = str(action.get("body", "")).strip()
+        if not body:
+            raise ExecutionError("Action 'github.pr.comment' requires non-empty field 'body'")
+
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments",
+                headers=headers,
+                json={"body": body},
+            )
+        payload = self._ensure_github_success(response)
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "pr_number": pr_number,
+            "comment_url": payload.get("html_url", ""),
+        }
+
+    async def _action_github_workflow_run(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(
+            run=run,
+            action=action,
+        )
+        workflow_id = str(action.get("workflow_id") or action.get("workflow", "")).strip()
+        if not workflow_id:
+            raise ExecutionError("Action 'github.workflow.run' requires field 'workflow_id'")
+
+        ref = str(action.get("ref", "")).strip()
+        if not ref:
+            headers = self._github_headers(connection)
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                repo_response = await client.get(
+                    f"https://api.github.com/repos/{owner}/{repo}",
+                    headers=headers,
+                )
+            repo_payload = self._ensure_github_success(repo_response)
+            ref = str(repo_payload.get("default_branch") or "main")
+
+        inputs_raw = action.get("inputs", {})
+        inputs = inputs_raw if isinstance(inputs_raw, dict) else {}
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(
+                f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches",
+                headers=headers,
+                json={"ref": ref, "inputs": inputs},
+            )
+        self._ensure_github_success(response)
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "workflow_id": workflow_id,
+            "ref": ref,
+            "workflow_dispatched": True,
+        }
+
+    async def _action_github_pr_create(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        action: dict[str, Any],
+        llm_content: str,
+        prior_outputs: list[str],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(
+            run=run,
+            action=action,
+            additional_texts=(step_model.instruction, llm_content, *prior_outputs),
+        )
+
+        readme_content = ""
+        raw_readme = action.get("readme_content")
+        if isinstance(raw_readme, str) and raw_readme.strip():
+            readme_content = raw_readme.strip()
+        if not readme_content:
+            readme_content = self._extract_readme_content(llm_content, prior_outputs) or ""
+        if not readme_content:
+            raise ExecutionError(
+                "Action 'github.pr.create' requires 'readme_content' or markdown README in step output"
+            )
+
+        pr_title = str(action.get("title") or self._build_pr_title(run.user_task)).strip()
+        pr_body = str(action.get("body") or self._build_pr_body(llm_content)).strip()
+        branch_name = str(action.get("branch") or self._build_pr_branch_name(run.id, step_model.order)).strip()
+
+        pr_payload = await self._create_github_pr(
+            connection=connection,
+            owner=owner,
+            repo=repo,
+            branch_name=branch_name,
+            readme_content=readme_content,
+            pr_title=pr_title,
+            pr_body=pr_body,
+        )
+        return {"success": True, **pr_payload}
+
+    async def _action_system_file_read(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(action.get("path", "")).strip()
+        if not raw_path:
+            raise ExecutionError("Action 'system.file.read' requires field 'path'")
+        resolved = await self._resolve_workspace_path(run=run, raw_path=raw_path)
+        if not resolved.exists():
+            raise ExecutionError(f"File not found: {resolved}")
+        if not resolved.is_file():
+            raise ExecutionError(f"Path is not a file: {resolved}")
+
+        encoding = str(action.get("encoding", "utf-8") or "utf-8")
+        content = resolved.read_text(encoding=encoding)
+        max_chars = int(action.get("max_chars", 12000) or 12000)
+        truncated = False
+        if max_chars > 0 and len(content) > max_chars:
+            content = content[:max_chars]
+            truncated = True
+
+        workspace_root = await self._get_workspace_root_for_run(run)
+        return {
+            "success": True,
+            "path": str(resolved.relative_to(workspace_root)),
+            "content": content,
+            "truncated": truncated,
+        }
+
+    async def _action_system_file_write(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(action.get("path", "")).strip()
+        if not raw_path:
+            raise ExecutionError("Action 'system.file.write' requires field 'path'")
+        content = action.get("content")
+        if not isinstance(content, str):
+            raise ExecutionError("Action 'system.file.write' requires string field 'content'")
+
+        resolved = await self._resolve_workspace_path(run=run, raw_path=raw_path)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        encoding = str(action.get("encoding", "utf-8") or "utf-8")
+        resolved.write_text(content, encoding=encoding)
+
+        workspace_root = await self._get_workspace_root_for_run(run)
+        return {
+            "success": True,
+            "path": str(resolved.relative_to(workspace_root)),
+            "bytes_written": len(content.encode(encoding)),
+        }
+
+    async def _action_system_shell_run(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        command = str(action.get("command", "")).strip()
+        if not command:
+            raise ExecutionError("Action 'system.shell.run' requires field 'command'")
+
+        workspace_root = await self._get_workspace_root_for_run(run)
+        cwd_raw = str(action.get("cwd", "")).strip()
+        cwd = workspace_root
+        if cwd_raw:
+            cwd = await self._resolve_workspace_path(run=run, raw_path=cwd_raw, must_exist=True)
+            if not cwd.is_dir():
+                raise ExecutionError(f"Shell cwd is not a directory: {cwd}")
+
+        timeout_seconds = int(action.get("timeout_seconds", 30) or 30)
+        process = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=max(timeout_seconds, 1))
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise ExecutionError(f"Shell command timed out after {timeout_seconds}s") from None
+
+        stdout_text = stdout.decode("utf-8", errors="replace")
+        stderr_text = stderr.decode("utf-8", errors="replace")
+        return {
+            "success": process.returncode == 0,
+            "command": command,
+            "return_code": process.returncode,
+            "stdout": stdout_text[:12000],
+            "stderr": stderr_text[:12000],
+            "cwd": str(cwd),
+        }
+
+    async def _action_system_network_fetch(self, *, action: dict[str, Any]) -> dict[str, Any]:
+        url = str(action.get("url", "")).strip()
+        if not url:
+            raise ExecutionError("Action 'system.network.fetch' requires field 'url'")
+        method = str(action.get("method", "GET") or "GET").upper()
+        if method not in {"GET", "POST"}:
+            raise ExecutionError("Action 'system.network.fetch' supports only GET and POST methods")
+
+        headers_raw = action.get("headers")
+        headers = headers_raw if isinstance(headers_raw, dict) else {}
+        body_raw = action.get("body")
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.request(
+                method,
+                url,
+                headers={str(k): str(v) for k, v in headers.items()},
+                json=body_raw if method == "POST" else None,
+            )
+        text = response.text
+        return {
+            "success": response.status_code < 400,
+            "status_code": response.status_code,
+            "url": str(response.url),
+            "body": text[:12000],
+        }
+
+    async def _action_platform_runs_view(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        limit = int(action.get("limit", 20) or 20)
+        limit = max(min(limit, 100), 1)
+
+        stmt = select(RunModel).order_by(RunModel.created_at.desc()).limit(limit)
+        if run.workspace_id:
+            stmt = stmt.where(RunModel.workspace_id == run.workspace_id)
+        result = await self.session.execute(stmt)
+        rows = result.scalars().all()
+        return {
+            "success": True,
+            "runs": [
+                {
+                    "id": row.id,
+                    "status": str(row.status),
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                }
+                for row in rows
+            ],
+        }
+
+    async def _action_platform_logs_view(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(action.get("run_id") or run.id)
+        limit = int(action.get("limit", 50) or 50)
+        limit = max(min(limit, 200), 1)
+        result = await self.session.execute(
+            select(LogEventModel)
+            .where(LogEventModel.run_id == run_id)
+            .order_by(LogEventModel.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        return {
+            "success": True,
+            "run_id": run_id,
+            "logs": [
+                {
+                    "level": row.level,
+                    "event_type": row.event_type,
+                    "message": row.message,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ],
+        }
+
+    async def _action_platform_artifacts_view(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(action.get("run_id") or run.id)
+        limit = int(action.get("limit", 50) or 50)
+        limit = max(min(limit, 200), 1)
+        result = await self.session.execute(
+            select(ArtifactModel)
+            .where(ArtifactModel.run_id == run_id)
+            .order_by(ArtifactModel.created_at.desc())
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        return {
+            "success": True,
+            "run_id": run_id,
+            "artifacts": [
+                {
+                    "id": row.id,
+                    "path": row.path,
+                    "mime_type": row.mime_type,
+                    "size_bytes": row.size_bytes,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ],
+        }
+
+    async def _action_platform_approvals_handle(self, *, action: dict[str, Any]) -> dict[str, Any]:
+        approval_id = str(action.get("approval_id", "")).strip()
+        if not approval_id:
+            raise ExecutionError("Action 'platform.approvals.handle' requires field 'approval_id'")
+
+        decision = str(action.get("decision", "approve")).strip().lower()
+        reviewer = str(action.get("reviewer", "agent")).strip()
+        comment = str(action.get("comment", "")).strip()
+
+        approval_service = ApprovalService(self.session)
+        if decision in {"approve", "approved"}:
+            approval = await approval_service.approve(approval_id, reviewer=reviewer, comment=comment)
+        elif decision in {"reject", "rejected"}:
+            approval = await approval_service.reject(approval_id, reviewer=reviewer, reason=comment)
+        else:
+            raise ExecutionError("Action 'platform.approvals.handle' decision must be approve|reject")
+        if not approval:
+            raise ExecutionError(f"Approval '{approval_id}' not found")
+
+        return {
+            "success": True,
+            "approval_id": approval.id,
+            "status": str(approval.status),
+            "reviewer": approval.reviewer or "",
+        }
+
+    async def _get_workspace_root_for_run(self, run: RunModel) -> Path:
+        if run.workspace_id:
+            result = await self.session.execute(
+                select(WorkspaceModel).where(WorkspaceModel.id == run.workspace_id)
+            )
+            workspace = result.scalar_one_or_none()
+            if workspace and workspace.root_directory:
+                return Path(workspace.root_directory).resolve()
+        raise ExecutionError("Run has no workspace root configured for filesystem actions")
+
+    async def _resolve_workspace_path(
+        self,
+        *,
+        run: RunModel,
+        raw_path: str,
+        must_exist: bool = False,
+    ) -> Path:
+        workspace_root = await self._get_workspace_root_for_run(run)
+        candidate = Path(raw_path)
+        resolved = (workspace_root / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+        if resolved != workspace_root and workspace_root not in resolved.parents:
+            raise ExecutionError(f"Path '{raw_path}' is outside workspace root")
+        if must_exist and not resolved.exists():
+            raise ExecutionError(f"Path does not exist: {resolved}")
+        return resolved
+
+    async def _get_github_connection_or_raise(self) -> GitHubConnectionModel:
+        connection = await self._get_latest_github_connection()
+        if not connection:
+            raise ExecutionError("No connected GitHub account found. Connect GitHub in Settings first.")
+        if not self._has_repo_scope(connection.scope):
+            raise ExecutionError("Connected GitHub account token has insufficient repo scope.")
+        return connection
+
+    def _github_headers(self, connection: GitHubConnectionModel) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {connection.access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agent-orchestrator",
+        }
+
+    def _resolve_github_target(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+        additional_texts: tuple[str, ...] = (),
+    ) -> tuple[str, str]:
+        owner_raw = action.get("owner")
+        repo_raw = action.get("repo")
+        if isinstance(owner_raw, str) and isinstance(repo_raw, str):
+            owner = owner_raw.strip()
+            repo = repo_raw.strip()
+            if owner and repo:
+                return owner, repo
+
+        for key in ("repository", "repository_url", "repo_url"):
+            value = action.get(key)
+            if not isinstance(value, str):
+                continue
+            parsed = self._parse_repo_reference_value(value)
+            if parsed:
+                return parsed
+
+        parsed = self._extract_github_repo_ref(run.user_task, *additional_texts)
+        if parsed:
+            return parsed
+        raise ExecutionError("Cannot resolve GitHub repository for action")
+
+    def _parse_repo_reference_value(self, value: str) -> tuple[str, str] | None:
+        raw = value.strip()
+        if not raw:
+            return None
+        if "/" in raw and "github.com" not in raw and " " not in raw:
+            owner, repo = raw.split("/", 1)
+            owner = owner.strip()
+            repo = repo.strip()
+            if owner and repo:
+                return owner, repo
+        return self._extract_github_repo_ref(raw)
 
     def _resolve_step_max_tokens(self, agent: AgentSchema) -> int:
         # Defensive cap to prevent provider-side hard failures for oversized completions.
@@ -1314,7 +1942,14 @@ class SequentialExecutor:
 
     def _ensure_github_success(self, response: httpx.Response) -> Any:
         if response.status_code < 400:
-            return response.json()
+            if response.status_code == 204:
+                return {}
+            if not response.content:
+                return {}
+            try:
+                return response.json()
+            except Exception:
+                return {}
         try:
             payload = response.json()
         except Exception:
