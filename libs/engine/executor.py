@@ -68,6 +68,10 @@ class SequentialExecutor:
         run.status = RunStatus.RUNNING
         run.started_at = datetime.now(UTC)
         emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "running"})
+        # Persist the state transition immediately so UI does not stay in READY
+        # while long-running steps are executing.
+        await self.session.flush()
+        await self.session.commit()
 
         # Get all steps ordered
         steps = await self._get_steps(run_id)

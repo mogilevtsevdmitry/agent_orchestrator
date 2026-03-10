@@ -122,7 +122,7 @@ async def test_execute_run_single_step(
     assert step.status == StepStatus.COMPLETED
     assert step.output_data == {"content": "Hello, World!"}
     llm_service.complete.assert_awaited_once()
-    session.commit.assert_awaited_once()
+    assert session.commit.await_count >= 1
 
 
 @pytest.mark.asyncio
