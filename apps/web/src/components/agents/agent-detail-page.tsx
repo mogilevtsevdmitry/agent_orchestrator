@@ -7,6 +7,7 @@ import { useAgent, useEnableAgent, useDisableAgent, useUpdateAgent } from "@/hoo
 import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { AgentEditFormDialog } from "./agent-edit-form-dialog";
+import { AgentPermissionsPanel } from "./agent-permissions-panel";
 
 const TAB_KEYS = ["overview", "prompt", "model", "permissions"] as const;
 
@@ -282,22 +283,12 @@ export function AgentDetailPage() {
 
         {/* Permissions Tab */}
         <Tabs.Content value="permissions">
-          <div className="rounded-xl border border-border bg-card p-5 max-w-xl">
-            <h3 className="text-sm font-medium mb-4">{t("agentDetail.tab_permissions")}</h3>
-            {agent.permission_profile_id ? (
-              <div className="rounded-lg bg-muted p-4">
-                <dt className="text-xs text-muted-foreground mb-1">{t("agentDetail.assignedProfile")}</dt>
-                <dd className="text-sm font-mono font-medium">{agent.permission_profile_id}</dd>
-                <p className="text-xs text-muted-foreground mt-2">
-                  {t("agentDetail.profileHint")}
-                </p>
-              </div>
-            ) : (
-              <div className="rounded-lg border border-dashed border-border p-4 text-center">
-                <p className="text-sm text-muted-foreground">{t("agentDetail.noProfile")}</p>
-                <p className="text-xs text-muted-foreground mt-1">{t("agentDetail.noProfileHint")}</p>
-              </div>
-            )}
+          <div className="max-w-3xl">
+            <AgentPermissionsPanel
+              agent={agent}
+              saving={updateMutation.isPending}
+              onUpdate={(data) => updateMutation.mutateAsync({ id: agent.id, data })}
+            />
           </div>
         </Tabs.Content>
       </Tabs.Root>

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
-from httpx import AsyncClient
+
+if TYPE_CHECKING:
+    from httpx import AsyncClient
 
 
 class TestCreateAgent:
@@ -123,6 +127,22 @@ class TestUpdateAgent:
         aid = create_resp.json()["id"]
         resp = await api_client.patch(f"/api/v1/agents/{aid}", json={})
         assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_update_tool_grants_and_policies(self, api_client: AsyncClient) -> None:
+        create_resp = await api_client.post("/api/v1/agents", json={"name": "Perm Agent"})
+        aid = create_resp.json()["id"]
+        resp = await api_client.patch(
+            f"/api/v1/agents/{aid}",
+            json={
+                "tool_grants": ["system.read", "github.pr.create"],
+                "policies": {"requires_manual_review": True},
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["tool_grants"] == ["system.read", "github.pr.create"]
+        assert data["policies"]["requires_manual_review"] is True
 
 
 class TestEnableDisableAgent:

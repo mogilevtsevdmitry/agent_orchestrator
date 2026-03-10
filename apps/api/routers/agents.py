@@ -33,6 +33,8 @@ def _to_detail(a: AgentModel) -> AgentDetailResponse:
         max_tokens=a.max_tokens,
         enabled=a.enabled,
         tags_json=a.tags_json if a.tags_json else [],
+        tool_grants=a.tool_grants if a.tool_grants else [],
+        policies=a.policies if a.policies else {},
         workspace_id=a.workspace_id,
         permission_profile_id=a.permission_profile_id,
         working_directory=a.working_directory,

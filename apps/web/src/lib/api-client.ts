@@ -140,6 +140,8 @@ export interface AgentDetailResponse {
   max_tokens: number;
   enabled: boolean;
   tags_json: string[];
+  tool_grants: string[];
+  policies: Record<string, unknown>;
   workspace_id: string | null;
   permission_profile_id: string | null;
   working_directory: string;
@@ -168,6 +170,8 @@ export interface CreateAgentRequest {
   permission_profile_id?: string;
   working_directory?: string;
   tags_json?: string[];
+  tool_grants?: string[];
+  policies?: Record<string, unknown>;
   enabled?: boolean;
 }
 
@@ -187,6 +191,8 @@ export interface UpdateAgentRequest {
   permission_profile_id?: string;
   working_directory?: string;
   tags_json?: string[];
+  tool_grants?: string[];
+  policies?: Record<string, unknown>;
   enabled?: boolean;
 }
 

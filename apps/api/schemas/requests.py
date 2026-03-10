@@ -196,6 +196,8 @@ class CreateAgentRequest(BaseModel):
     permission_profile_id: str | None = Field(None, description="Permission profile ID")
     working_directory: str = Field("", description="Working directory")
     tags_json: list[str] = Field(default_factory=list, description="Tags")
+    tool_grants: list[str] = Field(default_factory=list, description="Tool and capability grants")
+    policies: dict[str, object] = Field(default_factory=dict, description="Agent policies")
     enabled: bool = Field(True, description="Whether agent is enabled")
 
 
@@ -215,6 +217,8 @@ class UpdateAgentRequest(BaseModel):
     permission_profile_id: str | None = Field(None, description="Permission profile ID")
     working_directory: str | None = Field(None, description="Working directory")
     tags_json: list[str] | None = Field(None, description="Tags")
+    tool_grants: list[str] | None = Field(None, description="Tool and capability grants")
+    policies: dict[str, object] | None = Field(None, description="Agent policies")
     enabled: bool | None = Field(None, description="Whether agent is enabled")
 
 

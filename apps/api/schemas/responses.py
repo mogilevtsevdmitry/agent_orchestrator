@@ -35,6 +35,8 @@ class AgentDetailResponse(BaseModel):
     max_tokens: int = 4096
     enabled: bool = True
     tags_json: list[str] = []
+    tool_grants: list[str] = []
+    policies: dict[str, Any] = {}
     workspace_id: str | None = None
     permission_profile_id: str | None = None
     working_directory: str = ""
