@@ -16,6 +16,7 @@ from libs.domain.db.models import (
     ArtifactModel,
     EventModel,
     LedgerEventModel,
+    LogEventModel,
     PipelineNodeExecutionModel,
     PipelineTransitionHistoryModel,
     RunModel,
@@ -147,6 +148,17 @@ class SequentialExecutor:
                     timestamp=event.timestamp,
                 )
             )
+            self.session.add(
+                LogEventModel(
+                    id=_uuid(),
+                    run_id=event.run_id or run_id,
+                    step_id=event.step_id,
+                    level=self._event_to_log_level(event.event_type, event.payload or {}),
+                    event_type=str(event.event_type),
+                    message=self._event_to_log_message(event.event_type, event.payload or {}),
+                    payload_json=event.payload or {},
+                )
+            )
 
         run.updated_at = datetime.now(UTC)
         await self.session.commit()
@@ -252,8 +264,11 @@ class SequentialExecutor:
 
         order = await self._next_step_order(run_id)
         max_transitions = self._graph_transition_limit(run, pipeline)
+        same_false_limit = self._graph_same_condition_false_limit(run, pipeline)
         transition_count = self._get_graph_runtime_transition_count(run)
         previous_node_id: str | None = None
+        condition_last_signature: dict[str, str] = {}
+        condition_repeat_count: dict[str, int] = {}
 
         while current_node_id:
             await self._sync_external_run_state(run)
@@ -378,6 +393,37 @@ class SequentialExecutor:
                     ]
                     transition_reason = "condition_true" if condition_result else "condition_false"
                     node_output = {"result": condition_result}
+
+                    if condition_result:
+                        condition_last_signature.pop(current_node_id, None)
+                        condition_repeat_count.pop(current_node_id, None)
+                    else:
+                        previous_output = step_outputs.get(previous_node_id or "", {})
+                        signature = self._condition_false_signature(previous_output)
+                        if condition_last_signature.get(current_node_id) == signature:
+                            condition_repeat_count[current_node_id] = (
+                                condition_repeat_count.get(current_node_id, 1) + 1
+                            )
+                        else:
+                            condition_last_signature[current_node_id] = signature
+                            condition_repeat_count[current_node_id] = 1
+
+                        if condition_repeat_count[current_node_id] >= same_false_limit:
+                            comment = ""
+                            if isinstance(previous_output, dict):
+                                raw_comment = previous_output.get("comment")
+                                if isinstance(raw_comment, str):
+                                    comment = raw_comment.strip()
+                            details = (
+                                f" Last QA/comment: {comment[:240]}"
+                                if comment
+                                else ""
+                            )
+                            raise ExecutionError(
+                                "Condition loop detected: repeated identical false result "
+                                f"for node '{current_node_id}' {condition_repeat_count[current_node_id]} times."
+                                f"{details}"
+                            )
 
                 elif node_type == "approval":
                     gate_state = await self._handle_approval_gate(
@@ -970,6 +1016,32 @@ class SequentialExecutor:
                 return min(value, 10000)
         return defaults
 
+    def _graph_same_condition_false_limit(self, run: RunModel, pipeline: dict[str, Any]) -> int:
+        defaults = 3
+        candidates: list[Any] = [
+            (run.config or {}).get("graph_same_condition_false_limit"),
+            (run.config or {}).get("loop_policy", {}).get("max_same_condition_false")
+            if isinstance((run.config or {}).get("loop_policy"), dict)
+            else None,
+            pipeline.get("max_same_condition_false"),
+        ]
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return min(value, 100)
+        return defaults
+
+    def _condition_false_signature(self, payload: dict[str, Any]) -> str:
+        try:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+        except Exception:
+            return str(payload)
+
     def _resolve_graph_step_instruction(
         self,
         *,
@@ -989,8 +1061,45 @@ class SequentialExecutor:
         if not global_task:
             return template
 
-        # Always preserve the original user objective for graph node instructions.
-        return f"{template}\n\nGlobal task:\n{global_task}"
+        # Keep global task as context only to avoid forcing unrelated acceptance
+        # criteria (for example, QA before a PR-creation step).
+        return (
+            f"{template}\n\n"
+            "Context only (do not treat this as mandatory acceptance criteria for this step "
+            "unless explicitly requested above):\n"
+            f"{global_task}"
+        )
+
+    def _event_to_log_level(self, event_type: EventType, payload: dict[str, Any]) -> str:
+        if event_type in (EventType.STEP_FAILED, EventType.BUDGET_EXCEEDED):
+            return "error"
+        if event_type == EventType.RUN_STATUS_CHANGED:
+            status = str(payload.get("status", "")).lower()
+            if status in {"failed"}:
+                return "error"
+            if status in {"paused", "cancelled"}:
+                return "warn"
+        if event_type in (EventType.BUDGET_WARNING, EventType.RATE_LIMIT_DETECTED):
+            return "warn"
+        return "info"
+
+    def _event_to_log_message(self, event_type: EventType, payload: dict[str, Any]) -> str:
+        if event_type == EventType.RUN_STATUS_CHANGED:
+            status = payload.get("status", "unknown")
+            return f"Run status changed: {status}"
+        if event_type == EventType.STEP_STARTED:
+            return "Step started"
+        if event_type == EventType.STEP_COMPLETED:
+            return "Step completed"
+        if event_type == EventType.STEP_FAILED:
+            return f"Step failed: {payload.get('error', 'unknown error')}"
+        if event_type == EventType.LLM_INVOKED:
+            return (
+                "LLM invoked: "
+                f"{payload.get('model', 'unknown')} "
+                f"(in={payload.get('tokens_in', 0)}, out={payload.get('tokens_out', 0)})"
+            )
+        return str(event_type)
 
     def _activate_step(self, step_model: StepModel) -> None:
         status = StepStatus(step_model.status)

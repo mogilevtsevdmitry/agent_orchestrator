@@ -438,7 +438,8 @@ def test_resolve_graph_step_instruction_appends_global_task() -> None:
     )
 
     assert "Implement task and hand off to QA" in instruction
-    assert "Global task:\ncreate README and PR" in instruction
+    assert "Context only" in instruction
+    assert "create README and PR" in instruction
 
 
 def test_resolve_graph_step_instruction_renders_task_placeholder() -> None:
