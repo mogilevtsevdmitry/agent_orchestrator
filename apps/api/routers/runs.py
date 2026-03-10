@@ -59,6 +59,11 @@ def _run_response(r: RunModel) -> RunResponse:
 
 
 def _step_response(s: StepModel) -> StepResponse:
+    output_data = s.output_data if isinstance(s.output_data, dict) else {}
+    output_summary = getattr(s, "output_summary", "") or ""
+    if not output_summary and isinstance(output_data.get("content"), str):
+        output_summary = str(output_data.get("content"))[:500]
+    failure_reason = getattr(s, "failure_reason", None) or s.error
     return StepResponse(
         id=s.id,
         agent_name=s.agent_name,
@@ -68,8 +73,8 @@ def _step_response(s: StepModel) -> StepResponse:
         title=getattr(s, "title", ""),
         duration_ms=getattr(s, "duration_ms", 0),
         validation_status=getattr(s, "validation_status", ""),
-        output_summary=getattr(s, "output_summary", ""),
-        failure_reason=getattr(s, "failure_reason", None),
+        output_summary=output_summary,
+        failure_reason=failure_reason,
         started_at=s.started_at,
         completed_at=s.completed_at,
     )
@@ -552,6 +557,13 @@ async def _resolve_artifact_content(
         content = output_data.get("content") if isinstance(output_data, dict) else None
         if isinstance(content, str) and content:
             return content
+        if isinstance(output_data, dict) and output_data:
+            import json
+
+            try:
+                return json.dumps(output_data, ensure_ascii=False, indent=2)
+            except Exception:
+                return str(output_data)
 
     file_path = _resolve_artifact_path(artifact.path)
     if not file_path:

@@ -89,6 +89,28 @@ class TestRunResponseExtended:
         assert "validation_status" in s
         assert "failure_reason" in s
 
+    async def test_step_failure_reason_falls_back_to_error(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session)
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.status = "failed"
+        step.error = "GitHub API error: insufficient scope"
+        step.failure_reason = None
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}")
+        assert resp.status_code == 200
+        steps = resp.json()["steps"]
+        assert steps[0]["failure_reason"] == "GitHub API error: insufficient scope"
+
 
 # ── Steps endpoint ────────────────────────────────────
 
@@ -327,3 +349,34 @@ class TestArtifactContent:
         assert resp.status_code == 200
         assert resp.text == "final text"
         assert "attachment; filename=\"output.md\"" in resp.headers["content-disposition"]
+
+    async def test_get_artifact_content_from_structured_output(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session)
+        artifact_id = str(uuid.uuid4())
+
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.output_data = {"tests_passed": False, "comment": "missing permissions"}
+        db_session.add(ArtifactModel(
+            id=artifact_id,
+            step_id=step_id,
+            run_id=run_id,
+            path=f"runs/{run_id}/steps/{step_id}/output.md",
+            mime_type="application/json",
+            size_bytes=10,
+        ))
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}/artifacts/{artifact_id}/content")
+        assert resp.status_code == 200
+        content = resp.json()["content"]
+        assert "\"tests_passed\": false" in content
+        assert "\"comment\": \"missing permissions\"" in content

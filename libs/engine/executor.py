@@ -15,6 +15,7 @@ import httpx
 from sqlalchemy import select
 
 from libs.billing.budget import BudgetAlertLevel, BudgetGuard
+from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ApprovalModel,
     ArtifactModel,
@@ -542,6 +543,11 @@ class SequentialExecutor:
             if node_status == StepStatus.PAUSED:
                 break
 
+            if node_status == StepStatus.FAILED:
+                failure = node_error.get("error") if isinstance(node_error, dict) else None
+                if isinstance(failure, str) and failure.strip():
+                    run.error = failure.strip()[:4000]
+
             edge = self._pick_transition(outgoing, transition_candidates)
             if not edge:
                 if node_status == StepStatus.FAILED:
@@ -730,6 +736,13 @@ class SequentialExecutor:
                 path=f"runs/{run_id}/steps/{step_model.id}/output.md",
                 mime_type="text/markdown",
                 size_bytes=len(response.content.encode()),
+                metadata_json={
+                    "persisted_to_disk": self._persist_artifact_file(
+                        run_id=run_id,
+                        step_id=step_model.id,
+                        content=response.content,
+                    )
+                },
             )
         )
         emitter.emit(EventType.ARTIFACT_CREATED, run_id=run_id, step_id=step_model.id)
@@ -785,6 +798,8 @@ class SequentialExecutor:
                     prior_outputs=prior_outputs,
                 )
         except ExecutionError as exc:
+            # Preserve LLM output for diagnostics/artifacts even if post-actions fail.
+            step_model.output_data = step_output  # type: ignore[assignment]
             self._mark_step_failed(
                 step_model=step_model,
                 run_id=run_id,
@@ -1483,6 +1498,22 @@ class SequentialExecutor:
         if policy_cap > 0:
             return max(min(requested, policy_cap, hard_cap), 1)
         return max(min(requested, hard_cap), 1)
+
+    def _persist_artifact_file(self, *, run_id: str, step_id: str, content: str) -> bool:
+        settings = get_settings()
+        base_dir = settings.artifacts_dir.resolve()
+        relative = Path("runs") / run_id / "steps" / step_id / "output.md"
+        target = (base_dir / relative).resolve()
+
+        if target != base_dir and base_dir not in target.parents:
+            return False
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return True
+        except OSError:
+            return False
 
     async def _get_completed_step_contents(self, run_id: str) -> list[str]:
         result = await self.session.execute(
@@ -2226,6 +2257,8 @@ class SequentialExecutor:
     ) -> None:
         step_model.status = StepStatus.FAILED
         step_model.error = error
+        step_model.failure_reason = error
+        step_model.output_summary = error[:500]
         step_model.completed_at = datetime.now(UTC)
         emitter.emit(
             EventType.STEP_FAILED,

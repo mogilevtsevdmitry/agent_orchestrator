@@ -34,6 +34,9 @@ export function ArtifactsTab({ runId }: ArtifactsTabProps) {
 
   const artifacts = artifactsQuery.data ?? [];
   const selectedArtifact = artifacts.find((a) => a.id === selectedArtifactId) ?? null;
+  const previewErrorMessage = artifactContentQuery.error instanceof Error
+    ? artifactContentQuery.error.message
+    : t("runDetail.previewFailed");
 
   if (artifactsQuery.isLoading) {
     return <div className="text-sm text-muted-foreground animate-pulse py-4">{t("common.loading")}</div>;
@@ -154,7 +157,10 @@ export function ArtifactsTab({ runId }: ArtifactsTabProps) {
                 <div className="text-sm text-muted-foreground animate-pulse">{t("runDetail.previewLoading")}</div>
               )}
               {artifactContentQuery.isError && (
-                <div className="text-sm text-destructive">{t("runDetail.previewFailed")}</div>
+                <div className="text-sm text-destructive">
+                  {t("runDetail.previewFailed")}
+                  <div className="text-xs mt-1 opacity-80">{previewErrorMessage}</div>
+                </div>
               )}
               {artifactContentQuery.data && (
                 <div className="space-y-2">
