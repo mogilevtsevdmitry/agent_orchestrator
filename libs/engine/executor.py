@@ -112,7 +112,7 @@ class SequentialExecutor:
                 emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
         except ExecutionError as exc:
-            if run.status != RunStatus.PAUSED:
+            if run.status not in (RunStatus.PAUSED, RunStatus.CANCELLED):
                 error_message = str(exc) or "Execution failed"
                 run.status = RunStatus.FAILED
                 run.error = error_message
@@ -123,7 +123,7 @@ class SequentialExecutor:
                     payload={"status": "failed", "error": error_message},
                 )
         except Exception as exc:
-            if run.status != RunStatus.PAUSED:
+            if run.status not in (RunStatus.PAUSED, RunStatus.CANCELLED):
                 error_message = str(exc) or "Execution failed"
                 run.status = RunStatus.FAILED
                 run.error = error_message
@@ -163,6 +163,10 @@ class SequentialExecutor:
         prior_outputs: list[str],
     ) -> None:
         for step_model in steps:
+            await self._sync_external_run_state(run)
+            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
+                break
+
             step_status = StepStatus(step_model.status)
             if step_status == StepStatus.COMPLETED:
                 content = (step_model.output_data or {}).get("content")
@@ -251,7 +255,11 @@ class SequentialExecutor:
         transition_count = self._get_graph_runtime_transition_count(run)
         previous_node_id: str | None = None
 
-        while current_node_id and run.status == RunStatus.RUNNING:
+        while current_node_id:
+            await self._sync_external_run_state(run)
+            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
+                break
+
             if transition_count >= max_transitions:
                 raise ExecutionError(
                     f"Graph transition limit exceeded ({max_transitions}); loop policy must stop the cycle"
@@ -457,6 +465,9 @@ class SequentialExecutor:
         )
         return float(sum((event.cost or 0.0) for event in result.scalars().all()))
 
+    async def _sync_external_run_state(self, run: RunModel) -> None:
+        await self.session.refresh(run, attribute_names=["status", "blocked_reason", "updated_at"])
+
     def _is_graph_pipeline(self, run: RunModel) -> bool:
         pipeline = run.pipeline
         if not isinstance(pipeline, dict):
@@ -480,6 +491,8 @@ class SequentialExecutor:
         step_model.status = StepStatus.RUNNING
         step_model.started_at = datetime.now(UTC)
         await self.session.flush()
+        # Make the running step visible immediately in UI during long LLM calls.
+        await self.session.commit()
         emitter.emit(EventType.STEP_STARTED, run_id=run_id, step_id=step_model.id)
 
         agent = agents.get(step_model.agent_name)
