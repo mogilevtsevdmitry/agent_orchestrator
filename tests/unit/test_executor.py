@@ -461,3 +461,30 @@ def test_extract_agent_output_payload_parses_tests_passed_flag() -> None:
     )
 
     assert payload["tests_passed"] is False
+
+
+def test_extract_manual_blocking_reason_from_qa_comment() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    reason = executor._extract_manual_blocking_reason(
+        {
+            "tests_passed": False,
+            "comment": "Невозможно создать pull request: отсутствует доступ к репозиторию, требуется ручное действие.",
+        }
+    )
+
+    assert reason is not None
+    assert "pull request" in reason.lower()
+
+
+def test_extract_manual_blocking_reason_from_explicit_flag() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    reason = executor._extract_manual_blocking_reason(
+        {
+            "requires_manual_action": True,
+            "comment": "Need human approval for publish",
+        }
+    )
+
+    assert reason == "Need human approval for publish"

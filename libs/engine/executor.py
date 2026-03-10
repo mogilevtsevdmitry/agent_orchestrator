@@ -380,25 +380,54 @@ class SequentialExecutor:
                         step_statuses=step_statuses,
                         previous_node_id=previous_node_id,
                     )
-                    step_model.status = StepStatus.COMPLETED
-                    step_model.output_data = {"result": condition_result}  # type: ignore[assignment]
-                    step_model.completed_at = datetime.now(UTC)
-                    emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
 
-                    step_outputs[current_node_id] = step_model.output_data or {}
-                    step_statuses[current_node_id] = StepStatus.COMPLETED
-                    transition_candidates = [
-                        "on_condition_true" if condition_result else "on_condition_false",
-                        "fallback",
-                    ]
-                    transition_reason = "condition_true" if condition_result else "condition_false"
-                    node_output = {"result": condition_result}
+                    previous_output = step_outputs.get(previous_node_id or "", {})
+                    blocking_reason = None
+                    if not condition_result:
+                        blocking_reason = self._extract_manual_blocking_reason(previous_output)
+
+                    if blocking_reason:
+                        step_model.status = StepStatus.PAUSED
+                        step_model.output_data = {  # type: ignore[assignment]
+                            "result": False,
+                            "blocked": True,
+                            "blocking_reason": blocking_reason,
+                        }
+                        step_model.completed_at = None
+                        step_outputs[current_node_id] = step_model.output_data or {}
+                        step_statuses[current_node_id] = StepStatus.PAUSED
+                        node_status = StepStatus.PAUSED
+                        node_output = {
+                            "result": False,
+                            "blocked": True,
+                            "blocking_reason": blocking_reason,
+                        }
+                        run.status = RunStatus.PAUSED
+                        run.blocked_reason = blocking_reason[:2000]
+                        emitter.emit(
+                            EventType.RUN_STATUS_CHANGED,
+                            run_id=run_id,
+                            payload={"status": "paused", "blocked_reason": run.blocked_reason},
+                        )
+                    else:
+                        step_model.status = StepStatus.COMPLETED
+                        step_model.output_data = {"result": condition_result}  # type: ignore[assignment]
+                        step_model.completed_at = datetime.now(UTC)
+                        emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
+
+                        step_outputs[current_node_id] = step_model.output_data or {}
+                        step_statuses[current_node_id] = StepStatus.COMPLETED
+                        transition_candidates = [
+                            "on_condition_true" if condition_result else "on_condition_false",
+                            "fallback",
+                        ]
+                        transition_reason = "condition_true" if condition_result else "condition_false"
+                        node_output = {"result": condition_result}
 
                     if condition_result:
                         condition_last_signature.pop(current_node_id, None)
                         condition_repeat_count.pop(current_node_id, None)
-                    else:
-                        previous_output = step_outputs.get(previous_node_id or "", {})
+                    elif not blocking_reason:
                         signature = self._condition_false_signature(previous_output)
                         if condition_last_signature.get(current_node_id) == signature:
                             condition_repeat_count[current_node_id] = (
@@ -1041,6 +1070,49 @@ class SequentialExecutor:
             return json.dumps(payload, sort_keys=True, ensure_ascii=True)
         except Exception:
             return str(payload)
+
+    def _extract_manual_blocking_reason(self, payload: dict[str, Any]) -> str | None:
+        if not isinstance(payload, dict):
+            return None
+
+        explicit_reason = payload.get("blocking_reason")
+        if isinstance(explicit_reason, str) and explicit_reason.strip():
+            return explicit_reason.strip()
+
+        manual_flag_keys = (
+            "requires_manual_action",
+            "manual_action_required",
+            "needs_manual_action",
+            "blocked",
+        )
+        has_manual_flag = any(payload.get(key) is True for key in manual_flag_keys)
+
+        raw_comment = payload.get("comment")
+        comment = raw_comment.strip() if isinstance(raw_comment, str) else ""
+        comment_l = comment.lower()
+
+        blocker_markers = (
+            "cannot",
+            "can't",
+            "unable",
+            "manual",
+            "no access",
+            "не могу",
+            "невозможно",
+            "отсутств",
+            "ручн",
+            "требуются действия",
+            "требуется действие",
+        )
+        github_action_markers = ("pull request", "pull-request", " pr", "git push", "github")
+        has_blocker_marker = any(marker in comment_l for marker in blocker_markers)
+        has_github_marker = any(marker in comment_l for marker in github_action_markers)
+
+        if has_manual_flag:
+            return comment or "Manual action required to continue pipeline"
+        if has_blocker_marker and has_github_marker:
+            return comment or "Pipeline is blocked by missing repository access"
+        return None
 
     def _resolve_graph_step_instruction(
         self,
