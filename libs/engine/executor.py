@@ -188,9 +188,15 @@ class SequentialExecutor:
 
             step_status = StepStatus(step_model.status)
             if step_status == StepStatus.COMPLETED:
-                content = (step_model.output_data or {}).get("content")
-                if isinstance(content, str) and content:
-                    prior_outputs.append(content)
+                output_data = step_model.output_data if isinstance(step_model.output_data, dict) else {}
+                content = output_data.get("content")
+                fallback = content if isinstance(content, str) else ""
+                rendered = self._render_step_output_for_context(
+                    output_data=output_data,
+                    fallback_content=fallback,
+                )
+                if rendered:
+                    prior_outputs.append(rendered)
                 continue
 
             if step_model.step_type == StepType.APPROVAL_GATE:
@@ -215,7 +221,12 @@ class SequentialExecutor:
                 prior_outputs=prior_outputs,
                 budget_guard=budget_guard,
             )
-            prior_outputs.append(content)
+            prior_outputs.append(
+                self._render_step_output_for_context(
+                    output_data=step_model.output_data if isinstance(step_model.output_data, dict) else {},
+                    fallback_content=content,
+                )
+            )
 
     async def _execute_graph_pipeline(
         self,
@@ -395,7 +406,12 @@ class SequentialExecutor:
                         prior_outputs=prior_outputs,
                         budget_guard=budget_guard,
                     )
-                    prior_outputs.append(content)
+                    prior_outputs.append(
+                        self._render_step_output_for_context(
+                            output_data=step_model.output_data if isinstance(step_model.output_data, dict) else {},
+                            fallback_content=content,
+                        )
+                    )
                     node_output = step_model.output_data or {"content": content}
                     step_outputs[current_node_id] = node_output
                     step_statuses[current_node_id] = StepStatus.COMPLETED
@@ -1026,13 +1042,64 @@ class SequentialExecutor:
                 f"https://api.github.com/repos/{owner}/{repo}",
                 headers=headers,
             )
-        payload = self._ensure_github_success(response)
+            payload = self._ensure_github_success(response)
+            default_branch = str(payload.get("default_branch", "") or "main")
+
+            root_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/contents",
+                headers=headers,
+                params={"ref": default_branch},
+            )
+            root_payload = self._ensure_github_success(root_response)
+
+            readme_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/readme",
+                headers=headers,
+                params={"ref": default_branch},
+            )
+
+        root_entries: list[dict[str, Any]] = []
+        if isinstance(root_payload, list):
+            for item in root_payload[:200]:
+                if not isinstance(item, dict):
+                    continue
+                root_entries.append(
+                    {
+                        "name": item.get("name", ""),
+                        "path": item.get("path", ""),
+                        "type": item.get("type", ""),
+                        "size": item.get("size", 0),
+                    }
+                )
+
+        readme_exists = False
+        readme_path = ""
+        readme_preview = ""
+        if readme_response.status_code == 200:
+            readme_exists = True
+            readme_payload = self._ensure_github_success(readme_response)
+            readme_path = str(readme_payload.get("path", "") or "")
+            encoded = readme_payload.get("content")
+            if isinstance(encoded, str) and encoded.strip():
+                compact = encoded.replace("\n", "")
+                try:
+                    decoded = base64.b64decode(compact, validate=False).decode("utf-8", errors="replace")
+                    readme_preview = decoded[:4000]
+                except Exception:
+                    readme_preview = ""
+        elif readme_response.status_code != 404:
+            self._ensure_github_success(readme_response)
+
         return {
             "success": True,
             "repository": f"{owner}/{repo}",
-            "default_branch": payload.get("default_branch", ""),
+            "default_branch": default_branch,
             "private": bool(payload.get("private", False)),
             "html_url": payload.get("html_url", ""),
+            "root_entries": root_entries,
+            "readme_exists": readme_exists,
+            "readme_path": readme_path,
+            "readme_preview": readme_preview,
         }
 
     async def _action_github_repo_create(self, *, action: dict[str, Any]) -> dict[str, Any]:
@@ -1528,10 +1595,29 @@ class SequentialExecutor:
         )
         contents: list[str] = []
         for step in result.scalars().all():
-            content = (step.output_data or {}).get("content")
-            if isinstance(content, str) and content:
-                contents.append(content)
+            output_data = step.output_data if isinstance(step.output_data, dict) else {}
+            content = output_data.get("content")
+            fallback = content if isinstance(content, str) else ""
+            rendered = self._render_step_output_for_context(
+                output_data=output_data,
+                fallback_content=fallback,
+            )
+            if rendered:
+                contents.append(rendered)
         return contents
+
+    def _render_step_output_for_context(
+        self,
+        *,
+        output_data: dict[str, Any],
+        fallback_content: str,
+    ) -> str:
+        if output_data:
+            try:
+                return json.dumps(output_data, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                return str(output_data)
+        return fallback_content
 
     async def _get_latest_node_executions(
         self,

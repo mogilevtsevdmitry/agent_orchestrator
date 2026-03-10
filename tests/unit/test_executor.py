@@ -542,6 +542,29 @@ def test_has_repo_scope_treats_empty_as_unknown_but_allowed() -> None:
     assert executor._has_repo_scope("repo, read:user") is True
 
 
+def test_render_step_output_for_context_prefers_structured_payload() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    rendered = executor._render_step_output_for_context(
+        output_data={"tests_passed": False, "action_results": [{"type": "github.repo.read"}]},
+        fallback_content="plain text",
+    )
+
+    assert '"tests_passed": false' in rendered
+    assert "action_results" in rendered
+
+
+def test_render_step_output_for_context_falls_back_to_content() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    rendered = executor._render_step_output_for_context(
+        output_data={},
+        fallback_content="plain text",
+    )
+
+    assert rendered == "plain text"
+
+
 def test_extract_declared_actions_from_json_payload() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     step_output = {
