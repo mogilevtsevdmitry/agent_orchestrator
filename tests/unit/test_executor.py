@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from libs.domain.enums import ApprovalStatus, RunStatus, StepStatus
+from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus
 from libs.engine.executor import ExecutionError, SequentialExecutor
 from libs.runtime.llm_models import LLMError, LLMResponse, LLMUsage
 
@@ -490,6 +490,18 @@ def test_extract_manual_blocking_reason_from_explicit_flag() -> None:
     )
 
     assert reason == "Need human approval for publish"
+
+
+def test_event_to_log_message_includes_failed_error_details() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    message = executor._event_to_log_message(
+        EventType.RUN_STATUS_CHANGED,
+        {"status": "failed", "error": "GitHub API error: bad credentials"},
+    )
+
+    assert "failed" in message
+    assert "GitHub API error" in message
 
 
 def test_is_pull_request_step_detects_markers() -> None:

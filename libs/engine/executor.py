@@ -2207,6 +2207,12 @@ class SequentialExecutor:
     def _event_to_log_message(self, event_type: EventType, payload: dict[str, Any]) -> str:
         if event_type == EventType.RUN_STATUS_CHANGED:
             status = payload.get("status", "unknown")
+            error = payload.get("error")
+            blocked_reason = payload.get("blocked_reason")
+            if status == "failed" and isinstance(error, str) and error.strip():
+                return f"Run status changed: {status} ({error.strip()})"
+            if status == "paused" and isinstance(blocked_reason, str) and blocked_reason.strip():
+                return f"Run status changed: {status} ({blocked_reason.strip()})"
             return f"Run status changed: {status}"
         if event_type == EventType.STEP_STARTED:
             return "Step started"
