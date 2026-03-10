@@ -8,19 +8,35 @@ from typing import TYPE_CHECKING
 from apps.worker.celery_app import celery_app
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
+    from typing import Any
+
+_worker_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_worker_loop() -> asyncio.AbstractEventLoop:
+    global _worker_loop
+    if _worker_loop is None or _worker_loop.is_closed():
+        _worker_loop = asyncio.new_event_loop()
+    return _worker_loop
+
+
+def _run_in_worker_loop(coro: Coroutine[Any, Any, dict]) -> dict:
+    loop = _get_worker_loop()
+    asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
 
 
 @celery_app.task(bind=True, name="execute_run", max_retries=3)
 def execute_run(self, run_id: str) -> dict:
     """Execute a run asynchronously."""
-    return asyncio.run(_execute_run(run_id))
+    return _run_in_worker_loop(_execute_run(run_id))
 
 
 @celery_app.task(bind=True, name="execute_step", max_retries=3)
 def execute_step(self, run_id: str, step_id: str) -> dict:
     """Backward-compatible alias for legacy step task routing."""
-    return asyncio.run(_execute_run(run_id))
+    return _run_in_worker_loop(_execute_run(run_id))
 
 
 def enqueue_run_execution(run_id: str) -> None:
