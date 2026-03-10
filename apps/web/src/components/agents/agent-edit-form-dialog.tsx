@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { CircleHelp, X } from "lucide-react";
 import { toast } from "sonner";
@@ -42,35 +42,47 @@ export function AgentEditFormDialog({ open, onOpenChange, agent }: AgentEditForm
 
   const [name, setName] = useState("");
   const [providerId, setProviderId] = useState("");
+  const [modelName, setModelName] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [temperature, setTemperature] = useState("0.3");
   const [maxTokens, setMaxTokens] = useState("4096");
   const providerModelsQuery = useProviderModels(providerId);
   const providers = providersQuery.data ?? [];
   const selectedProvider = providers.find((p) => p.id === providerId) ?? null;
+  const providerModels = providerModelsQuery.data ?? [];
 
-  const resolvedModelName = (() => {
+  const providerModelOptions = useMemo(() => {
+    if (!selectedProvider) return [] as string[];
+    const normalized = providerModels
+      .filter((m) => m.enabled)
+      .map((m) => normalizeModelForProvider(selectedProvider.type, m.model_name))
+      .filter((m) => m.trim().length > 0);
+    return Array.from(new Set(normalized));
+  }, [providerModels, selectedProvider]);
+
+  const defaultProviderModel = useMemo(() => {
     if (!selectedProvider) return "";
-    const models = providerModelsQuery.data ?? [];
-    if (models.length > 0) {
-      const enabledModels = models.filter((m) => m.enabled);
-      const defaultModel = enabledModels.find((m) => m.is_default);
-      const candidate = defaultModel ?? enabledModels[0] ?? models[0];
+    const enabledModels = providerModels.filter((m) => m.enabled);
+    const defaultModel = enabledModels.find((m) => m.is_default);
+    const candidate = defaultModel ?? enabledModels[0];
+    if (candidate) {
       return normalizeModelForProvider(selectedProvider.type, candidate.model_name);
     }
     return fallbackModelByProviderType(selectedProvider.type);
-  })();
+  }, [providerModels, selectedProvider]);
 
   useEffect(() => {
     if (agent) {
       setName(agent.name);
       setProviderId(agent.provider_id ?? "");
+      setModelName(agent.model_name ?? "");
       setSystemPrompt(agent.system_prompt ?? "");
       setTemperature(String(agent.temperature));
       setMaxTokens(String(agent.max_tokens));
     } else {
       setName("");
       setProviderId("");
+      setModelName("");
       setSystemPrompt("");
       setTemperature("0.3");
       setMaxTokens("4096");
@@ -84,6 +96,15 @@ export function AgentEditFormDialog({ open, onOpenChange, agent }: AgentEditForm
     }
   }, [open, isEditing, providerId, providers]);
 
+  useEffect(() => {
+    if (!open || !selectedProvider) return;
+    setModelName((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return defaultProviderModel;
+      return normalizeModelForProvider(selectedProvider.type, trimmed);
+    });
+  }, [defaultProviderModel, open, selectedProvider]);
+
   const saving = createMutation.isPending || updateMutation.isPending;
 
   async function handleSubmit(e: React.FormEvent) {
@@ -92,14 +113,15 @@ export function AgentEditFormDialog({ open, onOpenChange, agent }: AgentEditForm
       toast.error(t("agents.noConnectedProviders"));
       return;
     }
-    if (!resolvedModelName) {
-      toast.error(t("agents.modelResolveFailed"));
+    const selectedModelName = normalizeModelForProvider(selectedProvider.type, modelName);
+    if (!selectedModelName) {
+      toast.error(t("agents.modelRequired"));
       return;
     }
     const data = {
       name,
       provider_id: providerId,
-      model_name: resolvedModelName,
+      model_name: selectedModelName,
       system_prompt: systemPrompt,
       prompt_source: "manual",
       temperature: parseFloat(temperature) || 0.3,
@@ -152,7 +174,10 @@ export function AgentEditFormDialog({ open, onOpenChange, agent }: AgentEditForm
               <label className="text-sm font-medium block mb-1.5">{t("agents.provider")}</label>
               <select
                 value={providerId}
-                onChange={(e) => setProviderId(e.target.value)}
+                onChange={(e) => {
+                  setProviderId(e.target.value);
+                  setModelName("");
+                }}
                 className="w-full rounded-lg border border-border bg-transparent px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
                 disabled={providersQuery.isLoading || providers.length === 0}
               >
@@ -188,14 +213,21 @@ export function AgentEditFormDialog({ open, onOpenChange, agent }: AgentEditForm
                 <div>
                   <label className="text-sm font-medium block mb-1.5">{t("agents.model")}</label>
                   <input
-                    value={resolvedModelName}
-                    readOnly
+                    value={modelName}
+                    onChange={(e) => setModelName(e.target.value)}
+                    list="provider-model-options"
                     className="w-full rounded-lg border border-border bg-transparent px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/20"
+                    placeholder={t("agents.modelPlaceholder")}
                   />
+                  <datalist id="provider-model-options">
+                    {providerModelOptions.map((model) => (
+                      <option key={model} value={model} />
+                    ))}
+                  </datalist>
                   <p className="mt-1 text-xs text-muted-foreground">
                     {providerModelsQuery.isLoading
                       ? t("agents.loadingProviderModels")
-                      : t("agents.modelAutoSelected")}
+                      : t("agents.modelManualHint")}
                   </p>
                 </div>
                 <div className="grid grid-cols-2 gap-3">

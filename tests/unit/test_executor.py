@@ -45,13 +45,17 @@ def _make_step(
     return step
 
 
-def _make_agent(name: str = "developer", policies: dict | None = None) -> MagicMock:
+def _make_agent(
+    name: str = "developer",
+    policies: dict | None = None,
+    max_tokens: int = 4096,
+) -> MagicMock:
     from libs.domain.schemas import AgentSchema, ModelProfile
 
     return AgentSchema(
         name=name,
         capabilities=["coding"],
-        model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=4096),
+        model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=max_tokens),
         policies=policies or {},
     )
 
@@ -205,6 +209,55 @@ async def test_execute_run_llm_error(
     assert run.status == RunStatus.FAILED
     assert step.status == StepStatus.FAILED
     assert step.error == "API error"
+
+
+@pytest.mark.asyncio
+async def test_execute_run_unexpected_llm_exception_marked_failed(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent()}
+
+    llm_service.complete = AsyncMock(side_effect=RuntimeError("provider crashed"))
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert run.error == "provider crashed"
+    assert step.status == StepStatus.FAILED
+    assert step.error == "provider crashed"
+
+
+@pytest.mark.asyncio
+async def test_execute_run_caps_step_max_tokens_before_llm_call(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent(max_tokens=150000)}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    llm_service.complete.assert_awaited_once()
+    _, kwargs = llm_service.complete.await_args
+    assert kwargs["max_tokens"] == 8192
 
 
 @pytest.mark.asyncio
@@ -374,3 +427,36 @@ def test_execution_error_is_exception() -> None:
     err = ExecutionError("test")
     assert isinstance(err, Exception)
     assert str(err) == "test"
+
+
+def test_resolve_graph_step_instruction_appends_global_task() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    instruction = executor._resolve_graph_step_instruction(
+        run_task="create README and PR",
+        instruction_template="Implement task and hand off to QA",
+    )
+
+    assert "Implement task and hand off to QA" in instruction
+    assert "Global task:\ncreate README and PR" in instruction
+
+
+def test_resolve_graph_step_instruction_renders_task_placeholder() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    instruction = executor._resolve_graph_step_instruction(
+        run_task="create README and PR",
+        instruction_template="Do: {{task}}",
+    )
+
+    assert instruction == "Do: create README and PR"
+
+
+def test_extract_agent_output_payload_parses_tests_passed_flag() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    payload = executor._extract_agent_output_payload(
+        "output.tests_passed=false\nComment: insufficient data",
+    )
+
+    assert payload["tests_passed"] is False

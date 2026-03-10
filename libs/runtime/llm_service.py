@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 
 import litellm
@@ -9,6 +10,7 @@ import litellm
 from libs.domain.config import Settings, get_settings
 from libs.runtime.llm_models import (
     AuthError,
+    LLMError,
     LLMMessage,
     LLMResponse,
     LLMUsage,
@@ -61,6 +63,10 @@ class LLMService:
             raise LLMTimeoutError(str(e), provider=model_name) from e
         except litellm.AuthenticationError as e:
             raise AuthError(str(e), provider=model_name) from e
+        except litellm.BadRequestError as e:
+            raise LLMError(str(e), provider=model_name, retryable=False) from e
+        except Exception as e:
+            raise LLMError(str(e), provider=model_name, retryable=False) from e
 
         # Extract usage
         usage_data = response.usage  # type: ignore[union-attr]
@@ -69,10 +75,8 @@ class LLMService:
 
         # Extract cost from LiteLLM's hidden params
         cost = 0.0
-        try:
+        with suppress(Exception):
             cost = litellm.completion_cost(completion_response=response)
-        except Exception:
-            pass
 
         content = response.choices[0].message.content or ""  # type: ignore[union-attr]
         finish_reason = response.choices[0].finish_reason or ""  # type: ignore[union-attr]

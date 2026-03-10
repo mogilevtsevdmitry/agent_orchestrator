@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from apps.worker.celery_app import celery_app
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @celery_app.task(bind=True, name="execute_run", max_retries=3)
@@ -31,8 +34,11 @@ def get_run_dispatcher() -> Callable[[str], None]:
 
 
 async def _execute_run(run_id: str) -> dict:
+    from sqlalchemy import select
+
     from libs.domain.config import get_settings
     from libs.domain.db.base import get_session_factory
+    from libs.domain.db.models import RunModel
     from libs.engine.executor import SequentialExecutor
     from libs.registry.service import AgentRegistryService
     from libs.runtime.llm_service import LLMService
@@ -47,5 +53,7 @@ async def _execute_run(run_id: str) -> dict:
         llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
         await executor.execute_run(run_id, agents_map)
+        result = await session.execute(select(RunModel.status).where(RunModel.id == run_id))
+        status = result.scalar_one_or_none() or "unknown"
 
-    return {"run_id": run_id, "status": "completed"}
+    return {"run_id": run_id, "status": str(status)}

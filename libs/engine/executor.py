@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -105,11 +107,28 @@ class SequentialExecutor:
                 run.finished_at = datetime.now(UTC)
                 emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
-        except ExecutionError:
+        except ExecutionError as exc:
             if run.status != RunStatus.PAUSED:
+                error_message = str(exc) or "Execution failed"
                 run.status = RunStatus.FAILED
+                run.error = error_message
                 run.finished_at = datetime.now(UTC)
-                emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "failed"})
+                emitter.emit(
+                    EventType.RUN_STATUS_CHANGED,
+                    run_id=run_id,
+                    payload={"status": "failed", "error": error_message},
+                )
+        except Exception as exc:
+            if run.status != RunStatus.PAUSED:
+                error_message = str(exc) or "Execution failed"
+                run.status = RunStatus.FAILED
+                run.error = error_message
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(
+                    EventType.RUN_STATUS_CHANGED,
+                    run_id=run_id,
+                    payload={"status": "failed", "error": error_message},
+                )
 
         # Persist all events
         for event in emitter.events:
@@ -224,8 +243,15 @@ class SequentialExecutor:
             raise ExecutionError("Graph pipeline has no valid start node")
 
         order = await self._next_step_order(run_id)
+        max_transitions = self._graph_transition_limit(run, pipeline)
+        transition_count = self._get_graph_runtime_transition_count(run)
+        previous_node_id: str | None = None
 
         while current_node_id and run.status == RunStatus.RUNNING:
+            if transition_count >= max_transitions:
+                raise ExecutionError(
+                    f"Graph transition limit exceeded ({max_transitions}); loop policy must stop the cycle"
+                )
             self._set_graph_runtime_current_node(run, current_node_id)
             node = nodes_by_id.get(current_node_id)
             if not isinstance(node, dict):
@@ -256,6 +282,9 @@ class SequentialExecutor:
                     to_node_id=next_node_id,
                     reason="start",
                 )
+                transition_count += 1
+                self._set_graph_runtime_transition_count(run, transition_count)
+                previous_node_id = current_node_id
                 current_node_id = next_node_id
                 continue
 
@@ -275,7 +304,10 @@ class SequentialExecutor:
                 id=_uuid(),
                 run_id=run_id,
                 agent_name=str(node_config.get("agent_name", "")),
-                instruction=str(node_config.get("instruction_template", run.user_task)),
+                instruction=self._resolve_graph_step_instruction(
+                    run_task=run.user_task,
+                    instruction_template=node_config.get("instruction_template"),
+                ),
                 order=order,
                 status=StepStatus.PENDING,
                 step_type=self._node_type_to_step_type(node_type),
@@ -295,9 +327,6 @@ class SequentialExecutor:
                 if node_type == "agent":
                     if not step_model.agent_name:
                         raise ExecutionError(f"Node '{current_node_id}' has no configured agent")
-                    step_model.instruction = str(
-                        node_config.get("instruction_template", run.user_task)
-                    )
                     content = await self._execute_agent_step(
                         run=run,
                         step_model=step_model,
@@ -322,6 +351,7 @@ class SequentialExecutor:
                         run=run,
                         step_outputs=step_outputs,
                         step_statuses=step_statuses,
+                        previous_node_id=previous_node_id,
                     )
                     step_model.status = StepStatus.COMPLETED
                     step_model.output_data = {"result": condition_result}  # type: ignore[assignment]
@@ -402,6 +432,9 @@ class SequentialExecutor:
                 to_node_id=next_node_id,
                 reason=transition_reason,
             )
+            transition_count += 1
+            self._set_graph_runtime_transition_count(run, transition_count)
+            previous_node_id = current_node_id
             current_node_id = next_node_id
 
     async def _get_run(self, run_id: str) -> RunModel | None:
@@ -481,13 +514,22 @@ class SequentialExecutor:
             }
 
         try:
+            resolved_max_tokens = self._resolve_step_max_tokens(agent)
             response = await self.llm.complete(
                 messages=messages,
                 model=agent.model_profile.model_name,
                 temperature=agent.model_profile.temperature,
-                max_tokens=agent.model_profile.max_tokens,
+                max_tokens=resolved_max_tokens,
             )
         except LLMError as exc:
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error=str(exc),
+            )
+            raise ExecutionError(str(exc)) from exc
+        except Exception as exc:
             self._mark_step_failed(
                 step_model=step_model,
                 run_id=run_id,
@@ -573,10 +615,31 @@ class SequentialExecutor:
                 raise ExecutionError("Run budget exceeded")
 
         step_model.status = StepStatus.COMPLETED
-        step_model.output_data = {"content": response.content}  # type: ignore[assignment]
+        step_model.output_data = self._extract_agent_output_payload(response.content)  # type: ignore[assignment]
         step_model.completed_at = datetime.now(UTC)
         emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
         return response.content
+
+    def _resolve_step_max_tokens(self, agent: AgentSchema) -> int:
+        # Defensive cap to prevent provider-side hard failures for oversized completions.
+        hard_cap = 8192
+        try:
+            requested = int(agent.model_profile.max_tokens)
+        except (TypeError, ValueError):
+            requested = 4096
+
+        if requested <= 0:
+            requested = 4096
+
+        policy_cap = 0
+        try:
+            policy_cap = int(agent.policies.get("max_tokens_per_step", 0))
+        except (TypeError, ValueError):
+            policy_cap = 0
+
+        if policy_cap > 0:
+            return max(min(requested, policy_cap, hard_cap), 1)
+        return max(min(requested, hard_cap), 1)
 
     async def _get_completed_step_contents(self, run_id: str) -> list[str]:
         result = await self.session.execute(
@@ -696,16 +759,32 @@ class SequentialExecutor:
         run: RunModel,
         step_outputs: dict[str, dict[str, Any]],
         step_statuses: dict[str, str],
+        previous_node_id: str | None = None,
     ) -> bool:
         field = str(node_config.get("field", "")).strip()
         operator = str(node_config.get("operator", "==")).strip()
         expected = node_config.get("value")
+
+        previous_output: dict[str, Any] = {}
+        previous_status: str | None = None
+        if previous_node_id:
+            previous_output = step_outputs.get(previous_node_id) or {}
+            previous_status = step_statuses.get(previous_node_id)
+        elif step_outputs:
+            latest_node_id = next(reversed(step_outputs))
+            previous_output = step_outputs.get(latest_node_id) or {}
+            previous_status = step_statuses.get(latest_node_id)
 
         context: dict[str, Any] = {
             "run": {
                 "status": str(run.status),
                 "retry_count": int(run.retry_count or 0),
             },
+            "step": {
+                "output": previous_output,
+                "status": previous_status,
+            },
+            "output": previous_output,
             "steps": {
                 "outputs": step_outputs,
                 "statuses": step_statuses,
@@ -752,10 +831,71 @@ class SequentialExecutor:
                 return expected in actual
             return False
 
-        if operator == "!=":
-            return actual != expected
+        left = self._coerce_condition_value(actual)
+        right = self._coerce_condition_value(expected)
 
-        return actual == expected
+        if operator == "!=":
+            return left != right
+
+        return left == right
+
+    def _coerce_condition_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            lowered = raw.lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+            if lowered in {"none", "null"}:
+                return None
+            if re.fullmatch(r"-?\d+", raw):
+                try:
+                    return int(raw)
+                except ValueError:
+                    return raw
+            if re.fullmatch(r"-?\d+\.\d+", raw):
+                try:
+                    return float(raw)
+                except ValueError:
+                    return raw
+            return raw
+        return value
+
+    def _extract_agent_output_payload(self, content: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {"content": content}
+        text = (content or "").strip()
+        if not text:
+            return payload
+
+        parsed = self._parse_json_object(text)
+        if isinstance(parsed, dict):
+            payload.update(parsed)
+            return payload
+
+        flag_match = re.search(r"tests_passed\s*[:=]\s*(true|false)", text, re.IGNORECASE)
+        if flag_match:
+            payload["tests_passed"] = flag_match.group(1).lower() == "true"
+
+        comment_match = re.search(r"comment\s*[:=]\s*(.+)", text, re.IGNORECASE)
+        if comment_match:
+            payload["comment"] = comment_match.group(1).strip()
+
+        return payload
+
+    def _parse_json_object(self, text: str) -> dict[str, Any] | None:
+        candidate = text
+        if "```" in text:
+            block_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+            if block_match:
+                candidate = block_match.group(1).strip()
+        try:
+            data = json.loads(candidate)
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            return data
+        return None
 
     def _get_graph_runtime_current_node(self, run: RunModel) -> str | None:
         if not isinstance(run.config, dict):
@@ -773,6 +913,67 @@ class SequentialExecutor:
         runtime_payload["current_node_id"] = node_id
         config["__graph_runtime__"] = runtime_payload
         run.config = config  # type: ignore[assignment]
+
+    def _get_graph_runtime_transition_count(self, run: RunModel) -> int:
+        if not isinstance(run.config, dict):
+            return 0
+        runtime = run.config.get("__graph_runtime__")
+        if not isinstance(runtime, dict):
+            return 0
+        raw = runtime.get("transition_count", 0)
+        try:
+            return max(int(raw), 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _set_graph_runtime_transition_count(self, run: RunModel, count: int) -> None:
+        config = dict(run.config or {})
+        runtime = config.get("__graph_runtime__")
+        runtime_payload: dict[str, Any] = dict(runtime) if isinstance(runtime, dict) else {}
+        runtime_payload["transition_count"] = max(int(count), 0)
+        config["__graph_runtime__"] = runtime_payload
+        run.config = config  # type: ignore[assignment]
+
+    def _graph_transition_limit(self, run: RunModel, pipeline: dict[str, Any]) -> int:
+        # Keep the default deterministic and cost-safe for accidental loops.
+        defaults = 100
+        candidates: list[Any] = [
+            (run.config or {}).get("graph_max_transitions"),
+            (run.config or {}).get("loop_policy", {}).get("max_transitions") if isinstance((run.config or {}).get("loop_policy"), dict) else None,
+            pipeline.get("max_transitions"),
+        ]
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return min(value, 10000)
+        return defaults
+
+    def _resolve_graph_step_instruction(
+        self,
+        *,
+        run_task: str,
+        instruction_template: Any,
+    ) -> str:
+        global_task = str(run_task or "").strip()
+        template = str(instruction_template or "").strip()
+
+        if not template:
+            return global_task
+
+        rendered = template.replace("{{task}}", global_task).replace("{{run_task}}", global_task)
+        if "{{task}}" in template or "{{run_task}}" in template:
+            return rendered
+
+        if not global_task:
+            return template
+
+        # Always preserve the original user objective for graph node instructions.
+        return f"{template}\n\nGlobal task:\n{global_task}"
 
     def _activate_step(self, step_model: StepModel) -> None:
         status = StepStatus(step_model.status)

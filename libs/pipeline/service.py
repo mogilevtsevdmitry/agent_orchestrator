@@ -220,27 +220,96 @@ def validate_pipeline_graph(
     if isolated_nodes:
         errors.append(f"Isolated nodes detected: {', '.join(sorted(isolated_nodes))}")
 
-    # Cycle detection (MVP: cycles are not allowed)
-    visiting: set[str] = set()
-    visited: set[str] = set()
+    # Cycle detection with explicit loop policy support
+    # Rules:
+    # - unguarded cycles are invalid;
+    # - cycles that include a condition node / condition expression / explicit loop policy are allowed.
+    index = 0
+    stack: list[str] = []
+    indices: dict[str, int] = {}
+    lowlinks: dict[str, int] = {}
+    on_stack: set[str] = set()
+    components: list[list[str]] = []
 
-    def _dfs(node_id: str) -> bool:
-        if node_id in visiting:
-            return True
-        if node_id in visited:
-            return False
-        visiting.add(node_id)
+    def _strong_connect(node_id: str) -> None:
+        nonlocal index
+        indices[node_id] = index
+        lowlinks[node_id] = index
+        index += 1
+        stack.append(node_id)
+        on_stack.add(node_id)
+
         for nxt in adjacency.get(node_id, []):
-            if _dfs(nxt):
-                return True
-        visiting.remove(node_id)
-        visited.add(node_id)
-        return False
+            if nxt not in indices:
+                _strong_connect(nxt)
+                lowlinks[node_id] = min(lowlinks[node_id], lowlinks[nxt])
+            elif nxt in on_stack:
+                lowlinks[node_id] = min(lowlinks[node_id], indices[nxt])
+
+        if lowlinks[node_id] == indices[node_id]:
+            component: list[str] = []
+            while stack:
+                current = stack.pop()
+                on_stack.remove(current)
+                component.append(current)
+                if current == node_id:
+                    break
+            components.append(component)
 
     for node_id in nodes_by_id:
-        if _dfs(node_id):
-            errors.append("Cycles are not supported in MVP without explicit loop policy")
-            break
+        if node_id not in indices:
+            _strong_connect(node_id)
+
+    cycle_components: list[list[str]] = []
+    for component in components:
+        if len(component) > 1:
+            cycle_components.append(component)
+            continue
+        single = component[0]
+        if single in adjacency.get(single, []):
+            cycle_components.append(component)
+
+    guarded_transitions = {
+        "on_condition_true",
+        "on_condition_false",
+        "on_failure",
+        "on_rejected",
+    }
+
+    for component in cycle_components:
+        component_set = set(component)
+        component_edges = [
+            edge
+            for edge in edge_items
+            if str(edge.get("source_node_id", "")) in component_set
+            and str(edge.get("target_node_id", "")) in component_set
+        ]
+        component_nodes = [nodes_by_id[node_id] for node_id in component]
+
+        has_condition_node = any(str(node.get("type", "")) == "condition" for node in component_nodes)
+        has_guarded_transition = any(
+            str(edge.get("transition_type", "")) in guarded_transitions
+            for edge in component_edges
+        )
+        has_condition_expression = any(
+            bool(str(edge.get("condition_expression", "")).strip())
+            for edge in component_edges
+        )
+        has_explicit_loop_policy = any(
+            isinstance(node.get("config_json"), dict)
+            and isinstance(node.get("config_json", {}).get("loop_policy"), dict)
+            for node in component_nodes
+        )
+
+        component_label = ", ".join(sorted(component))
+        if has_condition_node or has_guarded_transition or has_condition_expression or has_explicit_loop_policy:
+            warnings.append(
+                f"Cycle detected ({component_label}) and allowed due to guard condition / loop policy"
+            )
+        else:
+            errors.append(
+                f"Cycle detected ({component_label}) without explicit loop policy"
+            )
 
     return PipelineValidationResult(
         valid=len(errors) == 0,

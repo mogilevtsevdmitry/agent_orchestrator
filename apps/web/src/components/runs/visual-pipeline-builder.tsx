@@ -2,9 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
-  CircleDot,
   GitBranch,
-  Hand,
   LocateFixed,
   MousePointer2,
   Save,
@@ -28,8 +26,9 @@ import {
 import { cn } from "@/lib/utils";
 
 type PipelineModeNodeType = "start" | "agent" | "condition" | "approval" | "end";
-type CanvasMode = "select" | "connect" | "pan";
 type SaveState = "idle" | "saving" | "saved" | "error";
+const NODE_WIDTH = 170;
+const NODE_HEIGHT = 84;
 
 const TRANSITIONS = [
   "on_success",
@@ -63,6 +62,8 @@ interface DragState {
   startClientY: number;
   originX: number;
   originY: number;
+  moved: boolean;
+  snapshot: GraphSnapshot;
 }
 
 interface PanState {
@@ -72,10 +73,30 @@ interface PanState {
   originY: number;
 }
 
+interface ConnectDragState {
+  sourceNodeId: string;
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
+}
+
 interface Viewport {
   x: number;
   y: number;
   zoom: number;
+}
+
+interface GraphSnapshot {
+  nodes: PipelineNodeInput[];
+  edges: PipelineEdgeInput[];
+  pipelineName: string;
+  pipelineDescription: string;
+}
+
+interface CanvasClipboard {
+  kind: "node" | "edge";
+  payload: PipelineNodeInput | PipelineEdgeInput;
 }
 
 function addNodeError(map: Record<string, string[]>, nodeId: string, message: string) {
@@ -197,6 +218,61 @@ function defaultTransitionForSource(
   return "on_success";
 }
 
+function getEdgePath(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = x2 - x1;
+  const controlOffset = Math.min(Math.max(Math.abs(dx) * 0.45, 72), 220);
+  const c1x = x1 + controlOffset;
+  const c2x = x2 - controlOffset;
+  return `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
+}
+
+function getBezierMidpoint(x1: number, y1: number, x2: number, y2: number): { x: number; y: number } {
+  const dx = x2 - x1;
+  const controlOffset = Math.min(Math.max(Math.abs(dx) * 0.45, 72), 220);
+  const c1x = x1 + controlOffset;
+  const c2x = x2 - controlOffset;
+  const t = 0.5;
+  const omt = 1 - t;
+
+  const x =
+    omt * omt * omt * x1 +
+    3 * omt * omt * t * c1x +
+    3 * omt * t * t * c2x +
+    t * t * t * x2;
+  const y =
+    omt * omt * omt * y1 +
+    3 * omt * omt * t * y1 +
+    3 * omt * t * t * y2 +
+    t * t * t * y2;
+
+  return { x, y };
+}
+
+function edgeDisplayLabel(edge: PipelineEdgeInput): string {
+  const custom = String(edge.label ?? "").trim();
+  if (custom) return custom;
+  switch (edge.transition_type) {
+    case "on_condition_true":
+      return "TRUE";
+    case "on_condition_false":
+      return "FALSE";
+    case "on_success":
+      return "SUCCESS";
+    case "on_failure":
+      return "FAIL";
+    case "on_approved":
+      return "APPROVED";
+    case "on_rejected":
+      return "REJECTED";
+    case "on_timeout":
+      return "TIMEOUT";
+    case "fallback":
+      return "FALLBACK";
+    default:
+      return edge.transition_type;
+  }
+}
+
 export function VisualPipelineBuilder({
   agents,
   userTask,
@@ -214,13 +290,15 @@ export function VisualPipelineBuilder({
   const [pipelineName, setPipelineName] = useState("Visual Pipeline");
   const [pipelineDescription, setPipelineDescription] = useState("");
   const [viewport, setViewport] = useState<Viewport>({ x: 140, y: 120, zoom: 1 });
-  const [canvasMode, setCanvasMode] = useState<CanvasMode>("select");
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [saveError, setSaveError] = useState("");
+  const [undoDepth, setUndoDepth] = useState(0);
+  const [redoDepth, setRedoDepth] = useState(0);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>("start-1");
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [connectSourceNodeId, setConnectSourceNodeId] = useState<string | null>(null);
+  const [connectDrag, setConnectDrag] = useState<ConnectDragState | null>(null);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
 
@@ -278,12 +356,81 @@ export function VisualPipelineBuilder({
   const viewportRef = useRef(viewport);
   const dragRef = useRef<DragState | null>(null);
   const panRef = useRef<PanState | null>(null);
+  const connectDragRef = useRef<ConnectDragState | null>(null);
+  const undoStackRef = useRef<GraphSnapshot[]>([]);
+  const redoStackRef = useRef<GraphSnapshot[]>([]);
+  const clipboardRef = useRef<CanvasClipboard | null>(null);
 
   const [lastSavedSignature, setLastSavedSignature] = useState("");
 
   useEffect(() => {
     viewportRef.current = viewport;
   }, [viewport]);
+
+  useEffect(() => {
+    connectDragRef.current = connectDrag;
+  }, [connectDrag]);
+
+  const clientToWorld = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const zoom = viewportRef.current.zoom;
+    return {
+      x: (clientX - rect.left - viewportRef.current.x) / zoom,
+      y: (clientY - rect.top - viewportRef.current.y) / zoom,
+    };
+  }, []);
+
+  const captureSnapshot = useCallback((): GraphSnapshot => ({
+    nodes: structuredClone(nodes),
+    edges: structuredClone(edges),
+    pipelineName,
+    pipelineDescription,
+  }), [edges, nodes, pipelineDescription, pipelineName]);
+
+  const applySnapshot = useCallback((snapshot: GraphSnapshot) => {
+    setNodes(snapshot.nodes);
+    setEdges(snapshot.edges);
+    setPipelineName(snapshot.pipelineName);
+    setPipelineDescription(snapshot.pipelineDescription);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setConnectSourceNodeId(null);
+    setConnectDrag(null);
+  }, []);
+
+  const pushUndoSnapshot = useCallback((snapshot: GraphSnapshot) => {
+    undoStackRef.current.push(snapshot);
+    if (undoStackRef.current.length > 120) {
+      undoStackRef.current.shift();
+    }
+    setUndoDepth(undoStackRef.current.length);
+    redoStackRef.current = [];
+    setRedoDepth(0);
+  }, []);
+
+  const pushCurrentStateToUndo = useCallback(() => {
+    pushUndoSnapshot(captureSnapshot());
+  }, [captureSnapshot, pushUndoSnapshot]);
+
+  const undo = useCallback(() => {
+    const previous = undoStackRef.current.pop();
+    if (!previous) return;
+    redoStackRef.current.push(captureSnapshot());
+    setRedoDepth(redoStackRef.current.length);
+    setUndoDepth(undoStackRef.current.length);
+    applySnapshot(previous);
+  }, [applySnapshot, captureSnapshot]);
+
+  const redo = useCallback(() => {
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+    undoStackRef.current.push(captureSnapshot());
+    setUndoDepth(undoStackRef.current.length);
+    setRedoDepth(redoStackRef.current.length);
+    applySnapshot(next);
+  }, [applySnapshot, captureSnapshot]);
 
   const selectedNode = useMemo(
     () => nodes.find((node) => node.id === selectedNodeId) ?? null,
@@ -320,8 +467,6 @@ export function VisualPipelineBuilder({
   const fitToView = useCallback(() => {
     if (!canvasRef.current || nodes.length === 0) return;
 
-    const width = 170;
-    const height = 84;
     let minX = Number.POSITIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
@@ -332,8 +477,8 @@ export function VisualPipelineBuilder({
       const y = node.position_y ?? 0;
       minX = Math.min(minX, x);
       minY = Math.min(minY, y);
-      maxX = Math.max(maxX, x + width);
-      maxY = Math.max(maxY, y + height);
+      maxX = Math.max(maxX, x + NODE_WIDTH);
+      maxY = Math.max(maxY, y + NODE_HEIGHT);
     }
 
     const rect = canvasRef.current.getBoundingClientRect();
@@ -357,11 +502,13 @@ export function VisualPipelineBuilder({
   }, []);
 
   const removeEdge = useCallback((edgeId: string) => {
+    pushCurrentStateToUndo();
     setEdges((prev) => prev.filter((edge) => edge.id !== edgeId));
     setSelectedEdgeId((prev) => (prev === edgeId ? null : prev));
-  }, []);
+  }, [pushCurrentStateToUndo]);
 
   const removeNode = useCallback((nodeId: string) => {
+    pushCurrentStateToUndo();
     setNodes((prev) => prev.filter((node) => node.id !== nodeId));
     setEdges((prev) => prev.filter((edge) => edge.source_node_id !== nodeId && edge.target_node_id !== nodeId));
     setSelectedNodeId((prev) => (prev === nodeId ? null : prev));
@@ -372,9 +519,10 @@ export function VisualPipelineBuilder({
       return prev;
     });
     setConnectSourceNodeId((prev) => (prev === nodeId ? null : prev));
-  }, [edges]);
+  }, [edges, pushCurrentStateToUndo]);
 
   const addNode = useCallback((type: PipelineModeNodeType) => {
+    pushCurrentStateToUndo();
     const index = nodeCounter.current;
     nodeCounter.current += 1;
     const id = `${type}-${index}`;
@@ -410,12 +558,161 @@ export function VisualPipelineBuilder({
     setNodes((prev) => [...prev, nextNode]);
     setSelectedNodeId(id);
     setSelectedEdgeId(null);
-  }, [agents]);
+  }, [agents, pushCurrentStateToUndo]);
+
+  const applyDevTesterTemplate = useCallback(() => {
+    pushCurrentStateToUndo();
+    const developerAgent =
+      agents.find((agent) => /dev|developer|backend|frontend/i.test(agent.name))?.name ??
+      agents[0]?.name ??
+      "";
+    const testerAgent =
+      agents.find((agent) => /qa|test|tester|quality/i.test(agent.name))?.name ??
+      agents.find((agent) => agent.name !== developerAgent)?.name ??
+      developerAgent;
+
+    const templateNodes: PipelineNodeInput[] = [
+      {
+        id: "tpl-start",
+        type: "start",
+        name: "Start",
+        position_x: 60,
+        position_y: 180,
+        config_json: {},
+      },
+      {
+        id: "tpl-developer",
+        type: "agent",
+        name: "Developer",
+        position_x: 320,
+        position_y: 180,
+        config_json: {
+          agent_name: developerAgent,
+          instruction_template: "Реализуй задачу и передай результат на тестирование.",
+          timeout_seconds: 900,
+          retry_max: 1,
+        },
+      },
+      {
+        id: "tpl-tester",
+        type: "agent",
+        name: "Tester",
+        position_x: 580,
+        position_y: 180,
+        config_json: {
+          agent_name: testerAgent,
+          instruction_template:
+            "Проверь результат и верни СТРОГО JSON: {\"tests_passed\": true|false, \"comment\": \"...\"}.",
+          timeout_seconds: 900,
+          retry_max: 0,
+        },
+      },
+      {
+        id: "tpl-condition",
+        type: "condition",
+        name: "Tests Passed?",
+        position_x: 840,
+        position_y: 180,
+        config_json: {
+          field: "step.output.tests_passed",
+          operator: "==",
+          value: true,
+        },
+      },
+      {
+        id: "tpl-pr",
+        type: "agent",
+        name: "Create Pull Request",
+        position_x: 1100,
+        position_y: 120,
+        config_json: {
+          agent_name: developerAgent,
+          instruction_template: "Подготовь описание изменений и создай Pull Request.",
+          timeout_seconds: 600,
+          retry_max: 0,
+        },
+      },
+      {
+        id: "tpl-end",
+        type: "end",
+        name: "End",
+        position_x: 1360,
+        position_y: 120,
+        config_json: { result_type: "success" },
+      },
+    ];
+
+    const templateEdges: PipelineEdgeInput[] = [
+      {
+        id: "tpl-edge-1",
+        source_node_id: "tpl-start",
+        target_node_id: "tpl-developer",
+        transition_type: "on_success",
+        label: "start",
+        priority: 0,
+      },
+      {
+        id: "tpl-edge-2",
+        source_node_id: "tpl-developer",
+        target_node_id: "tpl-tester",
+        transition_type: "on_success",
+        label: "ready_for_test",
+        priority: 0,
+      },
+      {
+        id: "tpl-edge-3",
+        source_node_id: "tpl-tester",
+        target_node_id: "tpl-condition",
+        transition_type: "on_success",
+        label: "qa_result",
+        priority: 0,
+      },
+      {
+        id: "tpl-edge-4",
+        source_node_id: "tpl-condition",
+        target_node_id: "tpl-pr",
+        transition_type: "on_condition_true",
+        condition_expression: "step.output.tests_passed == true",
+        label: "tests_passed",
+        priority: 0,
+      },
+      {
+        id: "tpl-edge-5",
+        source_node_id: "tpl-condition",
+        target_node_id: "tpl-developer",
+        transition_type: "on_condition_false",
+        condition_expression: "step.output.tests_passed == false",
+        label: "tests_failed",
+        priority: 1,
+      },
+      {
+        id: "tpl-edge-6",
+        source_node_id: "tpl-pr",
+        target_node_id: "tpl-end",
+        transition_type: "on_success",
+        label: "pr_created",
+        priority: 0,
+      },
+    ];
+
+    setNodes(templateNodes);
+    setEdges(templateEdges);
+    setSelectedNodeId("tpl-condition");
+    setSelectedEdgeId(null);
+    setConnectSourceNodeId(null);
+    setConnectDrag(null);
+    setServerValidationErrors([]);
+    setServerValidationWarnings([]);
+    nodeCounter.current = 20;
+    edgeCounter.current = 20;
+    setViewport({ x: 90, y: 120, zoom: 0.72 });
+  }, [agents, pushCurrentStateToUndo]);
 
   const connectNodes = useCallback((sourceId: string, targetId: string) => {
     if (sourceId === targetId) return;
     const sourceNode = nodes.find((node) => node.id === sourceId);
     if (!sourceNode) return;
+    pushCurrentStateToUndo();
 
     const bySource = edges.filter((edge) => edge.source_node_id === sourceId);
     const transition = defaultTransitionForSource(sourceNode.type, bySource);
@@ -435,13 +732,15 @@ export function VisualPipelineBuilder({
     setEdges((prev) => [...prev, nextEdge]);
     setSelectedEdgeId(edgeId);
     setSelectedNodeId(null);
-  }, [edges, nodes]);
+  }, [edges, nodes, pushCurrentStateToUndo]);
 
   const updateNode = useCallback((nodeId: string, patch: Partial<PipelineNodeInput>) => {
+    pushCurrentStateToUndo();
     setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, ...patch } : node)));
-  }, []);
+  }, [pushCurrentStateToUndo]);
 
   const updateNodeConfig = useCallback((nodeId: string, patch: Record<string, unknown>) => {
+    pushCurrentStateToUndo();
     setNodes((prev) =>
       prev.map((node) => {
         if (node.id !== nodeId) return node;
@@ -454,11 +753,12 @@ export function VisualPipelineBuilder({
         };
       })
     );
-  }, []);
+  }, [pushCurrentStateToUndo]);
 
   const updateEdge = useCallback((edgeId: string, patch: Partial<PipelineEdgeInput>) => {
+    pushCurrentStateToUndo();
     setEdges((prev) => prev.map((edge) => (edge.id === edgeId ? { ...edge, ...patch } : edge)));
-  }, []);
+  }, [pushCurrentStateToUndo]);
 
   const saveDraft = useCallback(async (showToast = true): Promise<string | null> => {
     if (!pipelineName.trim()) {
@@ -588,6 +888,86 @@ export function VisualPipelineBuilder({
     }
   }, [removeEdge, removeNode, selectedEdgeId, selectedNodeId]);
 
+  const copySelection = useCallback(async () => {
+    if (selectedNode) {
+      const payload = structuredClone(selectedNode);
+      clipboardRef.current = { kind: "node", payload };
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      } catch {
+        // ignore clipboard write errors
+      }
+      return;
+    }
+
+    if (selectedEdge) {
+      const payload = structuredClone(selectedEdge);
+      clipboardRef.current = { kind: "edge", payload };
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      } catch {
+        // ignore clipboard write errors
+      }
+    }
+  }, [selectedEdge, selectedNode]);
+
+  const pasteSelection = useCallback(async () => {
+    let clip = clipboardRef.current;
+
+    if (!clip) {
+      try {
+        const text = await navigator.clipboard.readText();
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          if (typeof parsed.source_node_id === "string" && typeof parsed.target_node_id === "string") {
+            clip = { kind: "edge", payload: parsed as unknown as PipelineEdgeInput };
+          } else if (typeof parsed.type === "string" && typeof parsed.id === "string") {
+            clip = { kind: "node", payload: parsed as unknown as PipelineNodeInput };
+          }
+        }
+      } catch {
+        // ignore parse and clipboard read errors
+      }
+    }
+
+    if (!clip) return;
+
+    pushCurrentStateToUndo();
+
+    if (clip.kind === "node") {
+      const source = clip.payload as PipelineNodeInput;
+      const index = nodeCounter.current;
+      nodeCounter.current += 1;
+      const nextId = `${source.type}-${index}`;
+      const duplicated: PipelineNodeInput = {
+        ...structuredClone(source),
+        id: nextId,
+        name: source.name ? `${source.name} copy` : nextId,
+        position_x: (source.position_x ?? 0) + 40,
+        position_y: (source.position_y ?? 0) + 30,
+      };
+      setNodes((prev) => [...prev, duplicated]);
+      setSelectedNodeId(nextId);
+      setSelectedEdgeId(null);
+      return;
+    }
+
+    const edgeSource = clip.payload as PipelineEdgeInput;
+    const hasSource = nodes.some((node) => node.id === edgeSource.source_node_id);
+    const hasTarget = nodes.some((node) => node.id === edgeSource.target_node_id);
+    if (!hasSource || !hasTarget) return;
+
+    const nextId = `edge-${edgeCounter.current}`;
+    edgeCounter.current += 1;
+    const duplicated: PipelineEdgeInput = {
+      ...structuredClone(edgeSource),
+      id: nextId,
+    };
+    setEdges((prev) => [...prev, duplicated]);
+    setSelectedEdgeId(nextId);
+    setSelectedNodeId(null);
+  }, [nodes, pushCurrentStateToUndo]);
+
   useEffect(() => {
     if (!pipelineId) return;
     if (graphSignature === lastSavedSignature) return;
@@ -638,6 +1018,9 @@ export function VisualPipelineBuilder({
         const zoom = viewportRef.current.zoom;
         const dx = (event.clientX - drag.startClientX) / zoom;
         const dy = (event.clientY - drag.startClientY) / zoom;
+        if (!drag.moved && (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5)) {
+          drag.moved = true;
+        }
         setNodes((prev) =>
           prev.map((node) =>
             node.id === drag.nodeId
@@ -661,12 +1044,35 @@ export function VisualPipelineBuilder({
           x: pan.originX + dx,
           y: pan.originY + dy,
         }));
+        return;
+      }
+
+      const connect = connectDragRef.current;
+      if (connect) {
+        const world = clientToWorld(event.clientX, event.clientY);
+        setConnectDrag((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentX: world.x,
+                currentY: world.y,
+              }
+            : prev
+        );
       }
     };
 
     const onMouseUp = () => {
+      if (dragRef.current?.moved) {
+        pushUndoSnapshot(dragRef.current.snapshot);
+      }
+      if (connectDragRef.current) {
+        setConnectSourceNodeId(null);
+      }
       dragRef.current = null;
       panRef.current = null;
+      connectDragRef.current = null;
+      setConnectDrag(null);
       setDraggingNodeId(null);
     };
 
@@ -676,7 +1082,7 @@ export function VisualPipelineBuilder({
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, []);
+  }, [clientToWorld, pushUndoSnapshot]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -686,6 +1092,28 @@ export function VisualPipelineBuilder({
         target instanceof HTMLTextAreaElement ||
         target?.isContentEditable;
       if (isInput) return;
+
+      const modifierPressed = event.ctrlKey || event.metaKey;
+      if (modifierPressed && event.key.toLowerCase() === "z" && !event.shiftKey) {
+        event.preventDefault();
+        undo();
+        return;
+      }
+      if (modifierPressed && (event.key.toLowerCase() === "y" || (event.key.toLowerCase() === "z" && event.shiftKey))) {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (modifierPressed && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        void copySelection();
+        return;
+      }
+      if (modifierPressed && event.key.toLowerCase() === "v") {
+        event.preventDefault();
+        void pasteSelection();
+        return;
+      }
 
       if (event.code === "Space") {
         setIsSpacePressed(true);
@@ -697,16 +1125,6 @@ export function VisualPipelineBuilder({
           event.preventDefault();
           handleDeleteSelection();
         }
-      }
-
-      if (event.key.toLowerCase() === "v") {
-        setCanvasMode("select");
-      }
-      if (event.key.toLowerCase() === "c") {
-        setCanvasMode("connect");
-      }
-      if (event.key.toLowerCase() === "h") {
-        setCanvasMode("pan");
       }
     };
 
@@ -722,7 +1140,7 @@ export function VisualPipelineBuilder({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [handleDeleteSelection, selectedEdgeId, selectedNodeId]);
+  }, [copySelection, handleDeleteSelection, pasteSelection, redo, selectedEdgeId, selectedNodeId, undo]);
 
   function handleCanvasWheel(event: React.WheelEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -746,38 +1164,23 @@ export function VisualPipelineBuilder({
   }
 
   function handleCanvasMouseDown(event: React.MouseEvent<HTMLDivElement>) {
-    if (event.button === 1 || canvasMode === "pan" || isSpacePressed) {
-      event.preventDefault();
-      panRef.current = {
-        startClientX: event.clientX,
-        startClientY: event.clientY,
-        originX: viewportRef.current.x,
-        originY: viewportRef.current.y,
-      };
-      return;
-    }
-
+    if (event.button !== 0 && event.button !== 1 && !isSpacePressed) return;
+    event.preventDefault();
     clearSelection();
     setConnectSourceNodeId(null);
+    connectDragRef.current = null;
+    setConnectDrag(null);
+    panRef.current = {
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      originX: viewportRef.current.x,
+      originY: viewportRef.current.y,
+    };
   }
 
-  function handleNodeMouseDown(event: React.MouseEvent<HTMLButtonElement>, node: PipelineNodeInput) {
+  function handleNodeMouseDown(event: React.MouseEvent<HTMLDivElement>, node: PipelineNodeInput) {
     event.stopPropagation();
-
-    if (canvasMode === "connect") {
-      if (!connectSourceNodeId) {
-        setConnectSourceNodeId(node.id);
-        setSelectedNodeId(node.id);
-        setSelectedEdgeId(null);
-        return;
-      }
-
-      connectNodes(connectSourceNodeId, node.id);
-      setConnectSourceNodeId(node.id);
-      return;
-    }
-
-    if (event.button !== 0 || canvasMode === "pan" || isSpacePressed) {
+    if (event.button !== 0 || isSpacePressed) {
       return;
     }
 
@@ -787,10 +1190,49 @@ export function VisualPipelineBuilder({
       startClientY: event.clientY,
       originX: node.position_x ?? 0,
       originY: node.position_y ?? 0,
+      moved: false,
+      snapshot: captureSnapshot(),
     };
     setDraggingNodeId(node.id);
     setSelectedNodeId(node.id);
     setSelectedEdgeId(null);
+  }
+
+  function handleOutputHandleMouseDown(event: React.MouseEvent<HTMLDivElement>, node: PipelineNodeInput) {
+    if (isBusy) return;
+    if (event.button !== 0) return;
+    if (isSpacePressed) return;
+    event.stopPropagation();
+    event.preventDefault();
+
+    const startX = (node.position_x ?? 0) + NODE_WIDTH;
+    const startY = (node.position_y ?? 0) + NODE_HEIGHT / 2;
+    const world = clientToWorld(event.clientX, event.clientY);
+
+    setConnectDrag({
+      sourceNodeId: node.id,
+      startX,
+      startY,
+      currentX: world.x,
+      currentY: world.y,
+    });
+    setConnectSourceNodeId(node.id);
+    setSelectedNodeId(node.id);
+    setSelectedEdgeId(null);
+  }
+
+  function handleInputHandleMouseUp(event: React.MouseEvent<HTMLDivElement>, nodeId: string) {
+    event.stopPropagation();
+    event.preventDefault();
+    const activeConnect = connectDragRef.current;
+    if (!activeConnect) return;
+    if (activeConnect.sourceNodeId === nodeId) {
+      setConnectDrag(null);
+      return;
+    }
+    connectNodes(activeConnect.sourceNodeId, nodeId);
+    setConnectDrag(null);
+    setConnectSourceNodeId(null);
   }
 
   const hasAnyErrors = localValidation.errors.length > 0 || serverValidationErrors.length > 0;
@@ -814,6 +1256,15 @@ export function VisualPipelineBuilder({
               + {type}
             </button>
           ))}
+
+          <button
+            type="button"
+            onClick={applyDevTesterTemplate}
+            disabled={isBusy}
+            className="w-full rounded-md border border-primary/40 bg-primary/5 px-3 py-2 text-left text-sm hover:bg-primary/10 disabled:opacity-50"
+          >
+            {t("createRun.templateDevQaPr")}
+          </button>
 
           <div className="pt-3 mt-3 border-t border-border space-y-2">
             <label className="block text-xs text-muted-foreground">{t("createRun.pipelineName")}</label>
@@ -871,46 +1322,9 @@ export function VisualPipelineBuilder({
 
       <div className="min-h-0 flex flex-col">
         <div className="h-12 border-b border-border px-3 flex items-center justify-between bg-background">
-          <div className="inline-flex items-center rounded-md border border-border p-1 gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                setCanvasMode("select");
-                setConnectSourceNodeId(null);
-              }}
-              className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-1 text-xs",
-                canvasMode === "select" ? "bg-primary text-primary-foreground" : "hover:bg-muted"
-              )}
-            >
-              <MousePointer2 className="h-3.5 w-3.5" />
-              {t("createRun.modeSelect")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setCanvasMode("connect")}
-              className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-1 text-xs",
-                canvasMode === "connect" ? "bg-primary text-primary-foreground" : "hover:bg-muted"
-              )}
-            >
-              <CircleDot className="h-3.5 w-3.5" />
-              {t("createRun.modeConnect")}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCanvasMode("pan");
-                setConnectSourceNodeId(null);
-              }}
-              className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-1 text-xs",
-                canvasMode === "pan" ? "bg-primary text-primary-foreground" : "hover:bg-muted"
-              )}
-            >
-              <Hand className="h-3.5 w-3.5" />
-              {t("createRun.modePan")}
-            </button>
+          <div className="inline-flex items-center rounded-md border border-border px-2.5 py-1.5 gap-1.5 text-xs text-muted-foreground">
+            <MousePointer2 className="h-3.5 w-3.5" />
+            <span>Клик по узлу/линии — настройка, drag по пустому месту — панорама</span>
           </div>
 
           <div className="flex items-center gap-1">
@@ -941,6 +1355,9 @@ export function VisualPipelineBuilder({
             <span className="text-xs text-muted-foreground min-w-12 text-right">
               {Math.round(viewport.zoom * 100)}%
             </span>
+            <span className="text-[11px] text-muted-foreground ml-2">
+              ↶ {undoDepth} · ↷ {redoDepth}
+            </span>
           </div>
         </div>
 
@@ -949,68 +1366,133 @@ export function VisualPipelineBuilder({
           className={cn(
             "relative flex-1 min-h-0 overflow-hidden bg-[radial-gradient(circle_at_1px_1px,hsl(var(--border))_1px,transparent_0)] bg-[size:20px_20px]",
             "select-none",
-            canvasMode === "pan" || isSpacePressed ? "cursor-grab" : "cursor-default"
+            "cursor-grab"
           )}
           onWheel={handleCanvasWheel}
           onMouseDown={handleCanvasMouseDown}
         >
           <svg className="absolute inset-0 h-full w-full">
+            <defs>
+              <marker
+                id="pipeline-arrow"
+                markerWidth="12"
+                markerHeight="12"
+                refX="10"
+                refY="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M1,1 L11,6 L1,11 L3.5,6 Z" fill="hsl(var(--muted-foreground))" />
+              </marker>
+              <marker
+                id="pipeline-arrow-selected"
+                markerWidth="12"
+                markerHeight="12"
+                refX="10"
+                refY="6"
+                orient="auto-start-reverse"
+              >
+                <path d="M1,1 L11,6 L1,11 L3.5,6 Z" fill="hsl(var(--primary))" />
+              </marker>
+            </defs>
             <g transform={`translate(${viewport.x} ${viewport.y}) scale(${viewport.zoom})`}>
               {edges.map((edge) => {
                 const source = nodes.find((node) => node.id === edge.source_node_id);
                 const target = nodes.find((node) => node.id === edge.target_node_id);
                 if (!source || !target) return null;
 
-                const x1 = (source.position_x ?? 0) + 170;
-                const y1 = (source.position_y ?? 0) + 42;
+                const x1 = (source.position_x ?? 0) + NODE_WIDTH;
+                const y1 = (source.position_y ?? 0) + NODE_HEIGHT / 2;
                 const x2 = target.position_x ?? 0;
-                const y2 = (target.position_y ?? 0) + 42;
-                const cx = (x1 + x2) / 2;
-                const cy = (y1 + y2) / 2;
+                const y2 = (target.position_y ?? 0) + NODE_HEIGHT / 2;
+                const path = getEdgePath(x1, y1, x2, y2);
+                const { x: cx, y: cy } = getBezierMidpoint(x1, y1, x2, y2);
                 const selected = selectedEdgeId === edge.id;
+                const edgeLabel = edgeDisplayLabel(edge);
+                const labelWidth = Math.max(edgeLabel.length * 6.2 + 14, 62);
 
                 return (
                   <g key={edge.id}>
-                    <line
-                      x1={x1}
-                      y1={y1}
-                      x2={x2}
-                      y2={y2}
+                    <path
+                      d={path}
+                      fill="none"
                       stroke={selected ? "hsl(var(--primary))" : "hsl(var(--muted-foreground))"}
-                      strokeWidth={selected ? 2.5 : 1.6}
-                      opacity={selected ? 1 : 0.7}
+                      strokeWidth={selected ? 2.4 : 1.7}
+                      opacity={selected ? 1 : 0.78}
+                      markerEnd={selected ? "url(#pipeline-arrow-selected)" : "url(#pipeline-arrow)"}
                     />
-                    <line
-                      x1={x1}
-                      y1={y1}
-                      x2={x2}
-                      y2={y2}
+                    <path
+                      d={path}
+                      fill="none"
                       stroke="transparent"
                       strokeWidth={16}
+                      cursor="pointer"
                       onMouseDown={(event) => {
                         event.stopPropagation();
                         setSelectedEdgeId(edge.id);
                         setSelectedNodeId(null);
                         setConnectSourceNodeId(null);
                       }}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setSelectedEdgeId(edge.id);
+                        setSelectedNodeId(null);
+                        setConnectSourceNodeId(null);
+                      }}
                     />
-                    <text
-                      x={cx}
-                      y={cy - 6}
-                      textAnchor="middle"
-                      fontSize="11"
-                      fill={selected ? "hsl(var(--primary))" : "hsl(var(--muted-foreground))"}
+                    <g
+                      transform={`translate(${cx} ${cy - 11})`}
+                      className="cursor-pointer"
+                      onMouseDown={(event) => {
+                        event.stopPropagation();
+                        setSelectedEdgeId(edge.id);
+                        setSelectedNodeId(null);
+                      }}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setSelectedEdgeId(edge.id);
+                        setSelectedNodeId(null);
+                      }}
                     >
-                      {edge.transition_type}
-                    </text>
+                      <rect
+                        x={-labelWidth / 2}
+                        y={-9}
+                        rx={6}
+                        ry={6}
+                        width={labelWidth}
+                        height={18}
+                        fill={selected ? "hsl(var(--primary) / 0.13)" : "hsl(var(--background))"}
+                        stroke={selected ? "hsl(var(--primary) / 0.5)" : "hsl(var(--border))"}
+                      />
+                      <text
+                        x={0}
+                        y={3.5}
+                        textAnchor="middle"
+                        fontSize="10.5"
+                        fill={selected ? "hsl(var(--primary))" : "hsl(var(--muted-foreground))"}
+                      >
+                        {edgeLabel}
+                      </text>
+                    </g>
                   </g>
                 );
               })}
+
+              {connectDrag && (
+                <path
+                  d={getEdgePath(connectDrag.startX, connectDrag.startY, connectDrag.currentX, connectDrag.currentY)}
+                  fill="none"
+                  stroke="hsl(var(--primary))"
+                  strokeWidth={1.9}
+                  strokeDasharray="5 4"
+                  markerEnd="url(#pipeline-arrow-selected)"
+                  opacity={0.9}
+                />
+              )}
             </g>
           </svg>
 
           <div
-            className="absolute inset-0"
+            className="absolute inset-0 pointer-events-none"
             style={{
               transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
               transformOrigin: "0 0",
@@ -1018,17 +1500,17 @@ export function VisualPipelineBuilder({
           >
             {nodes.map((node) => {
               const isSelected = selectedNodeId === node.id;
-              const isConnectingFrom = connectSourceNodeId === node.id && canvasMode === "connect";
+              const isConnectingFrom =
+                connectSourceNodeId === node.id || connectDrag?.sourceNodeId === node.id;
               const nodeErrors = localValidation.nodeErrors[node.id] ?? [];
               const hasNodeErrors = nodeErrors.length > 0;
 
               return (
-                <button
+                <div
                   key={node.id}
-                  type="button"
                   onMouseDown={(event) => handleNodeMouseDown(event, node)}
                   className={cn(
-                    "absolute w-[170px] rounded-md border bg-card p-2 text-left shadow-sm transition",
+                    "absolute pointer-events-auto w-[170px] rounded-md border bg-card p-2 text-left shadow-sm transition",
                     "hover:shadow",
                     isSelected ? "border-primary ring-2 ring-primary/20" : "border-border",
                     isConnectingFrom && "border-emerald-500 ring-2 ring-emerald-500/20",
@@ -1037,6 +1519,22 @@ export function VisualPipelineBuilder({
                   )}
                   style={{ left: node.position_x ?? 0, top: node.position_y ?? 0 }}
                 >
+                  <div
+                    className={cn(
+                      "absolute -left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 rounded-full border bg-background",
+                      "border-border",
+                      connectDrag && connectDrag.sourceNodeId !== node.id && "border-primary/60"
+                    )}
+                    onMouseUp={(event) => handleInputHandleMouseUp(event, node.id)}
+                  />
+                  <div
+                    className={cn(
+                      "absolute -right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 rounded-full border bg-background",
+                      "border-border hover:border-primary hover:bg-primary/10",
+                      connectDrag?.sourceNodeId === node.id && "border-primary bg-primary/15"
+                    )}
+                    onMouseDown={(event) => handleOutputHandleMouseDown(event, node)}
+                  />
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] uppercase tracking-wide text-muted-foreground">{node.type}</span>
                     {hasNodeErrors && <AlertCircle className="h-3.5 w-3.5 text-destructive" />}
@@ -1052,18 +1550,11 @@ export function VisualPipelineBuilder({
                       {String(node.config_json?.field ?? "field")} {String(node.config_json?.operator ?? "==")} {String(node.config_json?.value ?? "")}
                     </p>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
 
-          {canvasMode === "connect" && (
-            <div className="absolute left-3 bottom-3 rounded-md border border-border bg-background/95 px-2.5 py-1.5 text-xs text-muted-foreground">
-              {connectSourceNodeId
-                ? t("createRun.connectHintTarget")
-                : t("createRun.connectHintSource")}
-            </div>
-          )}
         </div>
 
         <div className="h-12 border-t border-border px-3 flex items-center justify-between bg-background">
@@ -1176,7 +1667,21 @@ export function VisualPipelineBuilder({
                       {transition}
                     </option>
                   ))}
-                </select>
+                  </select>
+              </div>
+
+              <div>
+                <label className="block text-xs text-muted-foreground mb-1">{t("createRun.edgeCondition")}</label>
+                <input
+                  value={selectedEdge.condition_expression ?? ""}
+                  onChange={(event) =>
+                    updateEdge(selectedEdge.id, {
+                      condition_expression: event.target.value || null,
+                    })
+                  }
+                  placeholder='step.output.tests_passed == true'
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
+                />
               </div>
 
               <div>
