@@ -30,6 +30,9 @@ class LLMService:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        # Reduce noisy provider hint warnings in worker logs.
+        litellm.suppress_debug_info = True
+        litellm.set_verbose = False
         # Point LiteLLM at proxy only if explicitly configured
         if self.settings.litellm_api_base:
             litellm.api_base = self.settings.litellm_api_base
