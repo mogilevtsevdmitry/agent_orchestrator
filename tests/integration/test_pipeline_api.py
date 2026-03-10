@@ -56,6 +56,13 @@ def _minimal_pipeline(name: str = "Pipeline A") -> dict:
                 "transition_type": "on_success",
                 "priority": 0,
             },
+            {
+                "id": "edge-3",
+                "source_node_id": "agent-1",
+                "target_node_id": "end-1",
+                "transition_type": "on_failure",
+                "priority": 1,
+            },
         ],
     }
 

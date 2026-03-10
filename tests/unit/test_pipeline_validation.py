@@ -22,6 +22,12 @@ def test_validate_pipeline_graph_valid_minimal() -> None:
             "target_node_id": "end",
             "transition_type": "on_success",
         },
+        {
+            "id": "e3",
+            "source_node_id": "agent",
+            "target_node_id": "end",
+            "transition_type": "on_failure",
+        },
     ]
 
     result = validate_pipeline_graph(nodes=nodes, edges=edges)
@@ -130,7 +136,9 @@ def test_validate_pipeline_graph_allows_condition_guarded_cycles() -> None:
     edges = [
         {"id": "e1", "source_node_id": "start", "target_node_id": "developer", "transition_type": "on_success"},
         {"id": "e2", "source_node_id": "developer", "target_node_id": "tester", "transition_type": "on_success"},
+        {"id": "e2f", "source_node_id": "developer", "target_node_id": "end", "transition_type": "on_failure"},
         {"id": "e3", "source_node_id": "tester", "target_node_id": "condition", "transition_type": "on_success"},
+        {"id": "e3f", "source_node_id": "tester", "target_node_id": "end", "transition_type": "on_failure"},
         {
             "id": "e4",
             "source_node_id": "condition",

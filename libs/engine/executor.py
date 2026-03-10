@@ -322,14 +322,40 @@ class SequentialExecutor:
                 continue
 
             if node_type == "end":
+                result_type = str(node_config.get("result_type", "success")).strip().lower()
                 await self._record_node_execution(
                     run_id=run_id,
                     node_id=current_node_id,
                     status=StepStatus.COMPLETED,
                     input_payload={"node_type": node_type, "name": node_name},
-                    output_payload={"state": "ended"},
+                    output_payload={"state": "ended", "result_type": result_type},
                     error_payload={},
                 )
+                if result_type == "failed":
+                    run.status = RunStatus.FAILED
+                    run.error = run.error or f"Pipeline ended in failure node '{node_name}'"
+                    run.finished_at = datetime.now(UTC)
+                    emitter.emit(
+                        EventType.RUN_STATUS_CHANGED,
+                        run_id=run_id,
+                        payload={"status": "failed", "error": run.error},
+                    )
+                elif result_type == "cancelled":
+                    run.status = RunStatus.CANCELLED
+                    run.finished_at = datetime.now(UTC)
+                    emitter.emit(
+                        EventType.RUN_STATUS_CHANGED,
+                        run_id=run_id,
+                        payload={"status": "cancelled"},
+                    )
+                elif result_type == "paused_for_manual":
+                    run.status = RunStatus.PAUSED
+                    run.finished_at = None
+                    emitter.emit(
+                        EventType.RUN_STATUS_CHANGED,
+                        run_id=run_id,
+                        payload={"status": "paused"},
+                    )
                 self._set_graph_runtime_current_node(run, None)
                 break
 
@@ -512,7 +538,20 @@ class SequentialExecutor:
             edge = self._pick_transition(outgoing, transition_candidates)
             if not edge:
                 if node_status == StepStatus.FAILED:
-                    raise ExecutionError(step_model.error or "Pipeline step failed without failure transition")
+                    available_transitions = ", ".join(
+                        sorted(
+                            {
+                                str(item.get("transition_type", ""))
+                                for item in outgoing
+                                if item.get("transition_type")
+                            }
+                        )
+                    ) or "none"
+                    base_error = step_model.error or "Pipeline step failed"
+                    raise ExecutionError(
+                        f"{base_error}. Node '{node_name}' ({current_node_id}) has no "
+                        f"'on_failure' or 'fallback' transition. Available transitions: {available_transitions}"
+                    )
                 raise ExecutionError(
                     f"Node '{current_node_id}' has no valid outgoing transition for state '{transition_reason}'"
                 )

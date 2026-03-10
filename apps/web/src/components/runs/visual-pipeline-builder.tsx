@@ -142,6 +142,16 @@ function validateLocalGraph(nodes: PipelineNodeInput[], edges: PipelineEdgeInput
         errors.push(`${node.name || node.id}: ${message}`);
         addNodeError(nodeErrors, node.id, message);
       }
+      if (!outgoingTransitions.has("on_success")) {
+        const message = "Agent node: отсутствует on_success переход.";
+        errors.push(`${node.name || node.id}: ${message}`);
+        addNodeError(nodeErrors, node.id, message);
+      }
+      if (!outgoingTransitions.has("on_failure") && !outgoingTransitions.has("fallback")) {
+        const message = "Agent node: нужен on_failure или fallback переход.";
+        errors.push(`${node.name || node.id}: ${message}`);
+        addNodeError(nodeErrors, node.id, message);
+      }
     }
 
     if (node.type === "condition") {
@@ -640,6 +650,14 @@ export function VisualPipelineBuilder({
         position_y: 120,
         config_json: { result_type: "success" },
       },
+      {
+        id: "tpl-end-failed",
+        type: "end",
+        name: "Failed",
+        position_x: 1360,
+        position_y: 300,
+        config_json: { result_type: "failed" },
+      },
     ];
 
     const templateEdges: PipelineEdgeInput[] = [
@@ -660,12 +678,28 @@ export function VisualPipelineBuilder({
         priority: 0,
       },
       {
+        id: "tpl-edge-2f",
+        source_node_id: "tpl-developer",
+        target_node_id: "tpl-end-failed",
+        transition_type: "on_failure",
+        label: "developer_failed",
+        priority: 1,
+      },
+      {
         id: "tpl-edge-3",
         source_node_id: "tpl-tester",
         target_node_id: "tpl-condition",
         transition_type: "on_success",
         label: "qa_result",
         priority: 0,
+      },
+      {
+        id: "tpl-edge-3f",
+        source_node_id: "tpl-tester",
+        target_node_id: "tpl-end-failed",
+        transition_type: "on_failure",
+        label: "tester_failed",
+        priority: 1,
       },
       {
         id: "tpl-edge-4",
@@ -692,6 +726,14 @@ export function VisualPipelineBuilder({
         transition_type: "on_success",
         label: "pr_created",
         priority: 0,
+      },
+      {
+        id: "tpl-edge-6f",
+        source_node_id: "tpl-pr",
+        target_node_id: "tpl-end-failed",
+        transition_type: "on_failure",
+        label: "pr_failed",
+        priority: 1,
       },
     ];
 

@@ -175,6 +175,14 @@ def validate_pipeline_graph(
         if node_type == "start" and "on_success" not in transition_types:
             errors.append(f"Node '{node_id}': start node must have an 'on_success' edge")
 
+        if node_type == "agent":
+            if "on_success" not in transition_types:
+                errors.append(f"Node '{node_id}': agent node must have an 'on_success' edge")
+            if "on_failure" not in transition_types and "fallback" not in transition_types:
+                errors.append(
+                    f"Node '{node_id}': agent node must have 'on_failure' or 'fallback' edge"
+                )
+
         if node_type == "condition":
             if "on_condition_true" not in transition_types:
                 errors.append(f"Node '{node_id}': condition node must have 'on_condition_true' edge")
