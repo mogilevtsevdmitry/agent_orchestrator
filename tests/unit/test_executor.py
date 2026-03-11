@@ -640,6 +640,42 @@ def test_action_result_map_reuses_prior_action_results() -> None:
     assert result_map[key]["default_branch"] == "main"
 
 
+def test_rewrite_declared_action_converts_repo_read_to_pr_read_for_pr_task() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "проведи ревью PR https://github.com/mogilevtsevdmitry/desert-cat-runner-v3/pull/3"
+    step = _make_step(instruction=run.user_task)
+
+    rewritten = executor._rewrite_declared_action_for_runtime(
+        run=run,
+        step_model=step,
+        action={"type": "github.repo.read", "repository": "mogilevtsevdmitry/desert-cat-runner-v3"},
+        llm_content="",
+        prior_outputs=[],
+    )
+
+    assert rewritten["type"] == "github.pr.read"
+    assert rewritten["pr_number"] == 3
+
+
+def test_has_substantive_step_result_is_false_for_action_only_json() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    action_only_json = '{"summary":"Collecting PR data first","actions":[{"type":"github.repo.read","repository":"owner/repo"}]}'
+
+    result = executor._has_substantive_step_result(
+        step_output={
+            "summary": "Collecting PR data first",
+            "actions": [{"type": "github.repo.read", "repository": "owner/repo"}],
+            "action_results": [{"type": "github.repo.read", "repository": "owner/repo", "success": True}],
+            "content": action_only_json,
+        },
+        llm_content=action_only_json,
+        run_task="проведи ревью PR https://github.com/owner/repo/pull/3",
+    )
+
+    assert result is False
+
+
 def test_ensure_action_permission_supports_alias_grants() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     agent = _make_agent(tool_grants=["system.read"])
@@ -787,3 +823,57 @@ async def test_execute_run_pr_step_supports_legacy_tool_call_then_final_pr(
     assert llm_service.complete.await_count == 2
     repo_read.assert_awaited_once()
     create_pr.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_execute_run_pr_review_step_reads_pr_then_returns_review(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    run.user_task = "проведи ревью PR https://github.com/mogilevtsevdmitry/desert-cat-runner-v3/pull/3"
+    step = _make_step(instruction=run.user_task)
+    agents = {
+        "developer": _make_agent(
+            tool_grants=["github.repo.read"],
+        )
+    }
+    llm_service.complete = AsyncMock(
+        side_effect=[
+            _make_llm_response(
+                '{"summary":"Собираю данные по PR","actions":[{"type":"github.repo.read","repository":"mogilevtsevdmitry/desert-cat-runner-v3"}]}'
+            ),
+            _make_llm_response(
+                "Найден один риск: README отсутствует, поэтому onboarding проекта затруднён. "
+                "Рекомендация: принять PR только после добавления базовой документации."
+            ),
+        ]
+    )
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(
+            executor,
+            "_action_github_pr_read",
+            AsyncMock(
+                return_value={
+                    "success": True,
+                    "repository": "mogilevtsevdmitry/desert-cat-runner-v3",
+                    "pr_number": 3,
+                    "title": "docs: add README",
+                    "changed_files": [{"filename": "README.md", "status": "added", "patch": "# title"}],
+                }
+            ),
+        ) as pr_read,
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.COMPLETED
+    assert step.status == StepStatus.COMPLETED
+    assert "Рекомендация" in (step.output_summary or "")
+    assert llm_service.complete.await_count == 2
+    pr_read.assert_awaited_once()

@@ -96,6 +96,9 @@ class ContextBuilder:
             available_actions.append(
                 '- `{"type":"github.repo.read","repository":"owner/repo"}`'
             )
+            available_actions.append(
+                '- `{"type":"github.pr.read","repository":"owner/repo","pr_number":123}`'
+            )
         if "github.repo.create" in grants:
             available_actions.append(
                 '- `{"type":"github.repo.create","name":"new-repo","private":true}`'

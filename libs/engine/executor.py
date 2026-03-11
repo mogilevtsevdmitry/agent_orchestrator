@@ -935,11 +935,22 @@ class SequentialExecutor:
     ) -> dict[str, Any]:
         normalized = dict(action)
         action_type = self._normalize_action_type(normalized)
-        if action_type != "system.file.read":
+        if action_type not in {"system.file.read", "github.repo.read"}:
             return normalized
 
         raw_path = str(normalized.get("path", "")).strip()
         if not raw_path:
+            repository = str(normalized.get("repository", "")).strip()
+            if self._is_pull_request_review_step(step_model.instruction, run.user_task) and repository:
+                pr_ref = self._extract_github_pr_ref(run.user_task, step_model.instruction)
+                if pr_ref:
+                    owner, repo, pr_number = pr_ref
+                    if repository in {f"{owner}/{repo}", repo}:
+                        return {
+                            "type": "github.pr.read",
+                            "repository": f"{owner}/{repo}",
+                            "pr_number": pr_number,
+                        }
             return normalized
 
         repo_ref = self._extract_github_repo_ref(
@@ -953,6 +964,13 @@ class SequentialExecutor:
         owner, repo = repo_ref
 
         if raw_path in {repo, f"{owner}/{repo}", f"https://github.com/{owner}/{repo}"}:
+            pr_ref = self._extract_github_pr_ref(run.user_task, step_model.instruction)
+            if pr_ref and pr_ref[0] == owner and pr_ref[1] == repo:
+                return {
+                    "type": "github.pr.read",
+                    "repository": f"{owner}/{repo}",
+                    "pr_number": pr_ref[2],
+                }
             return {
                 "type": "github.repo.read",
                 "repository": f"{owner}/{repo}",
@@ -1034,6 +1052,7 @@ class SequentialExecutor:
             "system.file.readall": "system.file.read",
             "system.file.writeall": "system.file.write",
             "github.repo.read": "github.repo.read",
+            "github.pr.read": "github.pr.read",
             "github.pr.create": "github.pr.create",
             "github.pr.comment": "github.pr.comment",
             "github.repo.create": "github.repo.create",
@@ -1055,6 +1074,7 @@ class SequentialExecutor:
             "system.shell.run": [{"system.shell"}],
             "system.network.fetch": [{"system.network"}],
             "github.repo.read": [{"github.repo.read"}],
+            "github.pr.read": [{"github.repo.read"}],
             "github.pr.create": [{"github.pr.create"}],
             "github.pr.comment": [{"github.pr.comment"}],
             "github.repo.create": [{"github.repo.create"}],
@@ -1086,6 +1106,8 @@ class SequentialExecutor:
     ) -> dict[str, Any]:
         if action_type == "github.repo.read":
             return await self._action_github_repo_read(run=run, action=action)
+        if action_type == "github.pr.read":
+            return await self._action_github_pr_read(run=run, action=action)
         if action_type == "github.repo.create":
             return await self._action_github_repo_create(action=action)
         if action_type == "github.pr.comment":
@@ -1248,6 +1270,101 @@ class SequentialExecutor:
             "readme_exists": readme_exists,
             "readme_path": readme_path,
             "readme_preview": readme_preview,
+        }
+
+    async def _action_github_pr_read(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(
+            run=run,
+            action=action,
+        )
+
+        pr_number_raw = action.get("pr_number")
+        if pr_number_raw is None:
+            pr_number_raw = action.get("number")
+        if pr_number_raw is None:
+            pr_ref = self._extract_github_pr_ref(
+                run.user_task,
+                str(action.get("repository", "") or ""),
+            )
+            if pr_ref and pr_ref[0] == owner and pr_ref[1] == repo:
+                pr_number_raw = pr_ref[2]
+        try:
+            pr_number = int(pr_number_raw)
+        except (TypeError, ValueError):
+            raise ExecutionError("Action 'github.pr.read' requires numeric field 'pr_number'") from None
+
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            pr_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}",
+                headers=headers,
+            )
+            pr_payload = self._ensure_github_success(pr_response)
+
+            files_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/files",
+                headers=headers,
+                params={"per_page": "100"},
+            )
+            files_payload = self._ensure_github_success(files_response)
+
+            comments_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments",
+                headers=headers,
+                params={"per_page": "30"},
+            )
+            comments_payload = self._ensure_github_success(comments_response)
+
+        changed_files: list[dict[str, Any]] = []
+        if isinstance(files_payload, list):
+            for item in files_payload[:100]:
+                if not isinstance(item, dict):
+                    continue
+                changed_files.append(
+                    {
+                        "filename": item.get("filename", ""),
+                        "status": item.get("status", ""),
+                        "additions": item.get("additions", 0),
+                        "deletions": item.get("deletions", 0),
+                        "changes": item.get("changes", 0),
+                        "patch": str(item.get("patch", "") or "")[:4000],
+                    }
+                )
+
+        issue_comments: list[dict[str, Any]] = []
+        if isinstance(comments_payload, list):
+            for item in comments_payload[:30]:
+                if not isinstance(item, dict):
+                    continue
+                user = item.get("user") if isinstance(item.get("user"), dict) else {}
+                issue_comments.append(
+                    {
+                        "user": user.get("login", "") if isinstance(user, dict) else "",
+                        "body": str(item.get("body", "") or "")[:4000],
+                        "created_at": item.get("created_at"),
+                    }
+                )
+
+        head = pr_payload.get("head") if isinstance(pr_payload.get("head"), dict) else {}
+        base = pr_payload.get("base") if isinstance(pr_payload.get("base"), dict) else {}
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "pr_number": pr_number,
+            "title": pr_payload.get("title", ""),
+            "state": pr_payload.get("state", ""),
+            "body": str(pr_payload.get("body", "") or "")[:8000],
+            "html_url": pr_payload.get("html_url", ""),
+            "head_ref": head.get("ref", "") if isinstance(head, dict) else "",
+            "base_ref": base.get("ref", "") if isinstance(base, dict) else "",
+            "changed_files": changed_files,
+            "issue_comments": issue_comments,
         }
 
     async def _action_github_repo_create(self, *, action: dict[str, Any]) -> dict[str, Any]:
@@ -1965,6 +2082,11 @@ class SequentialExecutor:
                 "This is a Pull Request task. Return final README markdown in `readme_md` "
                 "or return action `github.pr.create` with non-empty `readme_content`."
             )
+        elif self._is_pull_request_review_step(step_model.instruction, run.user_task):
+            guidance_parts.append(
+                "This is a Pull Request review task. Do not stop after repository metadata. "
+                "Use PR details/files to produce a substantive review with findings, risks, and recommendation."
+            )
         else:
             guidance_parts.append(
                 "If no more external reads are required, return the substantive task result now."
@@ -2011,6 +2133,12 @@ class SequentialExecutor:
         }
         if self._is_pull_request_step(step_model.instruction):
             return True
+        if self._is_pull_request_review_step(step_model.instruction, run.user_task):
+            return not self._has_substantive_step_result(
+                step_output=step_output,
+                llm_content=llm_content,
+                run_task=run.user_task,
+            )
         return bool(action_types) and action_types <= read_only_actions and not self._has_substantive_step_result(
             step_output=step_output,
             llm_content=llm_content,
@@ -2024,6 +2152,34 @@ class SequentialExecutor:
         llm_content: str,
         run_task: str,
     ) -> bool:
+        action_results = step_output.get("action_results")
+        if isinstance(action_results, list):
+            action_types = {
+                str(item.get("type", "")).strip()
+                for item in action_results
+                if isinstance(item, dict)
+            }
+            if action_types and action_types <= {
+                "github.repo.read",
+                "github.pr.read",
+                "system.file.read",
+                "system.network.fetch",
+                "platform.runs.view",
+                "platform.logs.view",
+                "platform.artifacts.view",
+            }:
+                meaningful_non_action_keys = {
+                    key
+                    for key, value in step_output.items()
+                    if key not in {"content", "summary", "actions", "action_results"} and value not in (None, "", [], {})
+                }
+                if not meaningful_non_action_keys:
+                    parsed = self._parse_json_object((llm_content or "").strip())
+                    if isinstance(parsed, dict):
+                        parsed_keys = set(parsed.keys())
+                        if parsed_keys <= {"summary", "actions", "content"}:
+                            return False
+
         meaningful_keys = {
             key
             for key, value in step_output.items()
@@ -2039,6 +2195,24 @@ class SequentialExecutor:
         stripped = content.lower()
         task_text = (run_task or "").strip().lower()
         return bool(stripped and stripped != task_text and "<tool_call>" not in stripped)
+
+    def _is_pull_request_review_step(self, *texts: str) -> bool:
+        combined = "\n".join(text for text in texts if isinstance(text, str)).lower()
+        if not combined:
+            return False
+        if "/pull/" in combined or self._extract_github_pr_ref(combined) is not None:
+            return True
+        markers = (
+            "review pr",
+            "review pull request",
+            "ревью pr",
+            "ревью pull request",
+            "проведи ревью пр",
+            "проведи ревью pr",
+            "проведи ревью pull request",
+            "проведи review",
+        )
+        return any(marker in combined for marker in markers)
 
     def _derive_output_summary(self, output_data: dict[str, Any], fallback_content: str) -> str:
         for key in ("summary", "comment", "content"):
@@ -2385,6 +2559,30 @@ class SequentialExecutor:
                     repo = repo[:-4]
                 if owner and repo:
                     return owner, repo
+        return None
+
+    def _extract_github_pr_ref(self, *texts: str) -> tuple[str, str, int] | None:
+        patterns = (
+            r"github\.com[:/](?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/pull/(?P<number>\d+)",
+            r"https?://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)/pull/(?P<number>\d+)",
+        )
+        for text in texts:
+            if not isinstance(text, str) or not text:
+                continue
+            for pattern in patterns:
+                match = re.search(pattern, text)
+                if not match:
+                    continue
+                owner = str(match.group("owner")).strip()
+                repo = str(match.group("repo")).strip()
+                if repo.endswith(".git"):
+                    repo = repo[:-4]
+                try:
+                    number = int(match.group("number"))
+                except (TypeError, ValueError):
+                    continue
+                if owner and repo and number > 0:
+                    return owner, repo, number
         return None
 
     def _extract_readme_content(self, llm_content: str, prior_outputs: list[str]) -> str | None:
