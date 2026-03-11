@@ -601,6 +601,45 @@ def test_extract_declared_actions_from_legacy_tool_call_payload() -> None:
     assert actions == [{"type": "system.file.read", "path": "desert-cat-runner-v3"}]
 
 
+def test_build_internal_turn_guidance_blocks_repeated_repo_read() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    step = _make_step(instruction="создать pull request")
+
+    guidance = executor._build_internal_turn_guidance(
+        run=run,
+        step_model=step,
+        turn_index=1,
+        last_step_output={"action_results": [{"type": "github.repo.read"}]},
+        last_action_results=[
+            {
+                "type": "github.repo.read",
+                "repository": "mogilevtsevdmitry/desert-cat-runner-v3",
+            }
+        ],
+    )
+
+    assert "Do not call `github.repo.read` again" in guidance
+    assert "readme_md" in guidance
+
+
+def test_action_result_map_reuses_prior_action_results() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    result_map = executor._action_result_map(
+        {},
+        [
+            '{"action_results":[{"type":"github.repo.read","repository":"owner/repo","success":true,"default_branch":"main"}]}'
+        ],
+    )
+
+    key = executor._action_signature(
+        "github.repo.read",
+        {"type": "github.repo.read", "repository": "owner/repo"},
+    )
+    assert result_map[key]["default_branch"] == "main"
+
+
 def test_ensure_action_permission_supports_alias_grants() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     agent = _make_agent(tool_grants=["system.read"])

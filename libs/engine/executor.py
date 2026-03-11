@@ -36,7 +36,7 @@ from libs.engine.context_builder import ContextBuilder
 from libs.engine.state_machine import RunStateMachine, StepStateMachine
 from libs.observability.events import EventEmitter
 from libs.policies.engine import PolicyEngine, SpendLimitPolicy
-from libs.runtime.llm_models import LLMError
+from libs.runtime.llm_models import LLMError, LLMMessage
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -676,6 +676,8 @@ class SequentialExecutor:
         llm_contents: list[str] = []
         final_content = ""
         final_step_output: dict[str, Any] = {}
+        last_step_output: dict[str, Any] = {}
+        last_action_results: list[dict[str, Any]] = []
 
         try:
             max_turns = self._step_turn_limit(run=run, agent=agent, step_model=step_model)
@@ -686,6 +688,15 @@ class SequentialExecutor:
                     turn_prior_outputs,
                     knowledge_snippets=knowledge_context["snippets"],
                 )
+                guidance = self._build_internal_turn_guidance(
+                    run=run,
+                    step_model=step_model,
+                    turn_index=turn_index,
+                    last_step_output=last_step_output,
+                    last_action_results=last_action_results,
+                )
+                if guidance:
+                    messages.append(LLMMessage(role="user", content=guidance))
                 response = await self._invoke_agent_turn(
                     run_id=run_id,
                     step_model=step_model,
@@ -729,6 +740,8 @@ class SequentialExecutor:
                     step_output.update(github_pr)
 
                 final_step_output = step_output
+                last_step_output = step_output
+                last_action_results = action_results
                 if not self._should_continue_agent_step_turn(
                     run=run,
                     step_model=step_model,
@@ -801,6 +814,7 @@ class SequentialExecutor:
             return []
 
         results: list[dict[str, Any]] = []
+        cached_results = self._action_result_map(step_output, prior_outputs)
         for index, action in enumerate(actions):
             normalized_action = self._rewrite_declared_action_for_runtime(
                 run=run,
@@ -822,6 +836,22 @@ class SequentialExecutor:
                     "action": self._redact_action_payload(normalized_action),
                 },
             )
+            signature = self._action_signature(action_type, normalized_action)
+            if signature in cached_results:
+                cached_result = dict(cached_results[signature])
+                emitter.emit(
+                    EventType.ACTION_COMPLETED,
+                    run_id=run.id,
+                    step_id=step_model.id,
+                    payload={
+                        "action_type": action_type,
+                        "action": self._redact_action_payload(normalized_action),
+                        "result": self._summarize_action_result(cached_result),
+                        "cached": True,
+                    },
+                )
+                results.append({"type": action_type, **cached_result})
+                continue
             try:
                 result = await self._execute_single_action(
                     run=run,
@@ -950,6 +980,48 @@ class SequentialExecutor:
                 continue
             summary[key] = value
         return summary
+
+    def _action_signature(self, action_type: str, action: dict[str, Any]) -> str:
+        normalized = {key: value for key, value in action.items() if key not in {"summary"}}
+        try:
+            payload = json.dumps(normalized, ensure_ascii=True, sort_keys=True)
+        except Exception:
+            payload = str(normalized)
+        return f"{action_type}:{payload}"
+
+    def _action_result_map(
+        self,
+        step_output: dict[str, Any],
+        prior_outputs: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        result_map: dict[str, dict[str, Any]] = {}
+        sources: list[dict[str, Any]] = [step_output]
+        for text in prior_outputs:
+            parsed = self._parse_json_object(text)
+            if isinstance(parsed, dict):
+                sources.append(parsed)
+
+        for payload in sources:
+            raw_results = payload.get("action_results")
+            if not isinstance(raw_results, list):
+                continue
+            for item in raw_results:
+                if not isinstance(item, dict):
+                    continue
+                action_type = self._normalize_action_type(item)
+                if not action_type:
+                    continue
+                signature_source = {"type": action_type}
+                if "repository" in item:
+                    signature_source["repository"] = item["repository"]
+                if "path" in item:
+                    signature_source["path"] = item["path"]
+                if "url" in item:
+                    signature_source["url"] = item["url"]
+                result_map[self._action_signature(action_type, signature_source)] = {
+                    key: value for key, value in item.items() if key != "type"
+                }
+        return result_map
 
     def _normalize_action_type(self, action: dict[str, Any]) -> str:
         raw_type = action.get("type") or action.get("action")
@@ -1849,6 +1921,61 @@ class SequentialExecutor:
             if value > 0:
                 return min(value, 10)
         return 3
+
+    def _build_internal_turn_guidance(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        turn_index: int,
+        last_step_output: dict[str, Any],
+        last_action_results: list[dict[str, Any]],
+    ) -> str:
+        if turn_index <= 0 or not last_action_results:
+            return ""
+
+        action_types = [
+            str(item.get("type", "")).strip()
+            for item in last_action_results
+            if isinstance(item, dict)
+        ]
+        repeated_repo_read = action_types and all(action_type == "github.repo.read" for action_type in action_types)
+
+        guidance_parts: list[str] = [
+            "Runtime note: you already have the previous action results in context. "
+            "Use them to produce the final answer instead of repeating the same read-only action."
+        ]
+
+        if repeated_repo_read:
+            repo_names = [
+                str(item.get("repository", "")).strip()
+                for item in last_action_results
+                if isinstance(item, dict) and item.get("repository")
+            ]
+            repo_name = repo_names[0] if repo_names else ""
+            guidance_parts.append(
+                "Do not call `github.repo.read` again for the same repository unless you need a different path "
+                "that was not returned before."
+            )
+            if repo_name:
+                guidance_parts.append(f"Repository data already loaded: `{repo_name}`.")
+
+        if self._is_pull_request_step(step_model.instruction):
+            guidance_parts.append(
+                "This is a Pull Request task. Return final README markdown in `readme_md` "
+                "or return action `github.pr.create` with non-empty `readme_content`."
+            )
+        else:
+            guidance_parts.append(
+                "If no more external reads are required, return the substantive task result now."
+            )
+
+        if "action_results" in last_step_output:
+            guidance_parts.append(
+                "The previous action results are sufficient context for the next answer."
+            )
+
+        return "\n".join(guidance_parts)
 
     def _should_continue_agent_step_turn(
         self,
