@@ -667,155 +667,101 @@ class SequentialExecutor:
             step_model=step_model,
             agent=agent,
         )
-        messages = self.context_builder.build(
-            agent,
-            step_schema,
-            prior_outputs,
-            knowledge_snippets=knowledge_context["snippets"],
-        )
         if knowledge_context["chunk_ids"]:
             step_model.input_data = {
                 **(step_model.input_data or {}),
                 "knowledge_chunk_ids": knowledge_context["chunk_ids"],
             }
+        turn_prior_outputs = list(prior_outputs)
+        llm_contents: list[str] = []
+        final_content = ""
+        final_step_output: dict[str, Any] = {}
 
         try:
-            resolved_max_tokens = self._resolve_step_max_tokens(agent)
-            response = await self.llm.complete(
-                messages=messages,
-                model=agent.model_profile.model_name,
-                temperature=agent.model_profile.temperature,
-                max_tokens=resolved_max_tokens,
-            )
-        except LLMError as exc:
-            self._mark_step_failed(
-                step_model=step_model,
-                run_id=run_id,
-                emitter=emitter,
-                error=str(exc),
-            )
-            raise ExecutionError(str(exc)) from exc
-        except Exception as exc:
-            self._mark_step_failed(
-                step_model=step_model,
-                run_id=run_id,
-                emitter=emitter,
-                error=str(exc),
-            )
-            raise ExecutionError(str(exc)) from exc
-
-        post_policy = policy_engine.post_check(
-            {
-                "tokens_out": response.usage.tokens_out,
-                "cost": response.usage.cost,
-            }
-        )
-        if not post_policy.allowed:
-            self._mark_step_failed(
-                step_model=step_model,
-                run_id=run_id,
-                emitter=emitter,
-                error="; ".join(post_policy.violations),
-            )
-            raise ExecutionError(step_model.error or "Policy check failed")
-
-        emitter.emit(
-            EventType.LLM_INVOKED,
-            run_id=run_id,
-            step_id=step_model.id,
-            payload={
-                "model": response.model,
-                "tokens_in": response.usage.tokens_in,
-                "tokens_out": response.usage.tokens_out,
-                "cost": response.usage.cost,
-            },
-        )
-
-        self.session.add(
-            LedgerEventModel(
-                id=_uuid(),
-                run_id=run_id,
-                step_id=step_model.id,
-                tokens_in=response.usage.tokens_in,
-                tokens_out=response.usage.tokens_out,
-                cost=response.usage.cost,
-                provider=response.usage.provider,
-                model=response.usage.model,
-            )
-        )
-
-        self.session.add(
-            ArtifactModel(
-                id=_uuid(),
-                step_id=step_model.id,
-                run_id=run_id,
-                path=f"runs/{run_id}/steps/{step_model.id}/output.md",
-                mime_type="text/markdown",
-                size_bytes=len(response.content.encode()),
-                metadata_json={
-                    "persisted_to_disk": self._persist_artifact_file(
-                        run_id=run_id,
-                        step_id=step_model.id,
-                        content=response.content,
-                    )
-                },
-            )
-        )
-        emitter.emit(EventType.ARTIFACT_CREATED, run_id=run_id, step_id=step_model.id)
-
-        if budget_guard:
-            budget_status = budget_guard.record_cost(response.usage.cost)
-            if budget_status.alert_level in (BudgetAlertLevel.WARNING, BudgetAlertLevel.CRITICAL):
-                emitter.emit(
-                    EventType.BUDGET_WARNING,
-                    run_id=run_id,
-                    step_id=step_model.id,
-                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
+            max_turns = self._step_turn_limit(run=run, agent=agent, step_model=step_model)
+            for turn_index in range(max_turns):
+                messages = self.context_builder.build(
+                    agent,
+                    step_schema,
+                    turn_prior_outputs,
+                    knowledge_snippets=knowledge_context["snippets"],
                 )
-            elif budget_status.alert_level == BudgetAlertLevel.EXCEEDED:
-                emitter.emit(
-                    EventType.BUDGET_EXCEEDED,
+                response = await self._invoke_agent_turn(
                     run_id=run_id,
-                    step_id=step_model.id,
-                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
-                )
-                self._mark_step_failed(
                     step_model=step_model,
-                    run_id=run_id,
+                    messages=messages,
+                    agent=agent,
                     emitter=emitter,
-                    error="Run budget exceeded",
+                    budget_guard=budget_guard,
+                    turn_index=turn_index,
+                    policy_engine=policy_engine,
                 )
-                raise ExecutionError("Run budget exceeded")
+                final_content = response.content
+                llm_contents.append(response.content)
 
-        try:
-            step_output = self._extract_agent_output_payload(response.content)
-            action_results = await self._execute_declared_actions(
-                run=run,
-                step_model=step_model,
-                agent=agent,
-                step_output=step_output,
-                llm_content=response.content,
-                prior_outputs=prior_outputs,
-            )
-            if action_results:
-                step_output["action_results"] = action_results
-
-            github_pr = None
-            has_pr_action = any(
-                isinstance(item, dict) and item.get("type") == "github.pr.create"
-                for item in action_results
-            )
-            if not has_pr_action and not action_results:
-                github_pr = await self._maybe_execute_github_pr_step(
+                step_output = self._extract_agent_output_payload(response.content)
+                action_results = await self._execute_declared_actions(
                     run=run,
                     step_model=step_model,
                     agent=agent,
+                    step_output=step_output,
                     llm_content=response.content,
-                    prior_outputs=prior_outputs,
+                    prior_outputs=turn_prior_outputs,
+                    emitter=emitter,
+                )
+                if action_results:
+                    step_output["action_results"] = action_results
+
+                github_pr = None
+                has_pr_action = any(
+                    isinstance(item, dict) and item.get("type") == "github.pr.create"
+                    for item in action_results
+                )
+                if not has_pr_action and not action_results:
+                    github_pr = await self._maybe_execute_github_pr_step(
+                        run=run,
+                        step_model=step_model,
+                        agent=agent,
+                        llm_content=response.content,
+                        prior_outputs=turn_prior_outputs,
+                    )
+                if github_pr:
+                    step_output.update(github_pr)
+
+                final_step_output = step_output
+                if not self._should_continue_agent_step_turn(
+                    run=run,
+                    step_model=step_model,
+                    step_output=step_output,
+                    llm_content=response.content,
+                    action_results=action_results,
+                ):
+                    break
+
+                turn_prior_outputs.append(
+                    self._render_step_output_for_context(
+                        output_data=step_output,
+                        fallback_content=response.content,
+                    )
+                )
+            else:
+                raise ExecutionError(
+                    f"Agent step exceeded {max_turns} internal turns without producing final output"
                 )
         except ExecutionError as exc:
-            # Preserve LLM output for diagnostics/artifacts even if post-actions fail.
-            step_model.output_data = step_output  # type: ignore[assignment]
+            if final_step_output:
+                step_model.output_data = final_step_output  # type: ignore[assignment]
+            elif llm_contents:
+                step_model.output_data = {"content": llm_contents[-1]}  # type: ignore[assignment]
+            self._record_diagnostic_artifact(
+                run_id=run_id,
+                step_id=step_model.id,
+                step_model=step_model,
+                error=str(exc),
+                llm_contents=llm_contents,
+                output_data=final_step_output,
+                emitter=emitter,
+            )
             self._mark_step_failed(
                 step_model=step_model,
                 run_id=run_id,
@@ -823,14 +769,21 @@ class SequentialExecutor:
                 error=str(exc),
             )
             raise
-        if github_pr:
-            step_output.update(github_pr)
 
         step_model.status = StepStatus.COMPLETED
-        step_model.output_data = step_output  # type: ignore[assignment]
+        step_model.output_data = final_step_output  # type: ignore[assignment]
+        step_model.output_summary = self._derive_output_summary(final_step_output, final_content)
         step_model.completed_at = datetime.now(UTC)
         emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
-        return response.content
+        self._record_text_artifact(
+            run_id=run_id,
+            step_id=step_model.id,
+            filename="output.md",
+            content=final_content,
+            mime_type="text/markdown",
+            emitter=emitter,
+        )
+        return final_content
 
     async def _execute_declared_actions(
         self,
@@ -841,6 +794,7 @@ class SequentialExecutor:
         step_output: dict[str, Any],
         llm_content: str,
         prior_outputs: list[str],
+        emitter: EventEmitter,
     ) -> list[dict[str, Any]]:
         actions = self._extract_declared_actions(step_output, llm_content)
         if not actions:
@@ -848,17 +802,56 @@ class SequentialExecutor:
 
         results: list[dict[str, Any]] = []
         for index, action in enumerate(actions):
-            action_type = self._normalize_action_type(action)
-            if not action_type:
-                raise ExecutionError(f"Action #{index + 1} has no valid 'type'")
-            self._ensure_action_permission(agent, action_type)
-            result = await self._execute_single_action(
+            normalized_action = self._rewrite_declared_action_for_runtime(
                 run=run,
                 step_model=step_model,
                 action=action,
-                action_type=action_type,
                 llm_content=llm_content,
                 prior_outputs=prior_outputs,
+            )
+            action_type = self._normalize_action_type(normalized_action)
+            if not action_type:
+                raise ExecutionError(f"Action #{index + 1} has no valid 'type'")
+            self._ensure_action_permission(agent, action_type)
+            emitter.emit(
+                EventType.ACTION_STARTED,
+                run_id=run.id,
+                step_id=step_model.id,
+                payload={
+                    "action_type": action_type,
+                    "action": self._redact_action_payload(normalized_action),
+                },
+            )
+            try:
+                result = await self._execute_single_action(
+                    run=run,
+                    step_model=step_model,
+                    action=normalized_action,
+                    action_type=action_type,
+                    llm_content=llm_content,
+                    prior_outputs=prior_outputs,
+                )
+            except ExecutionError as exc:
+                emitter.emit(
+                    EventType.ACTION_FAILED,
+                    run_id=run.id,
+                    step_id=step_model.id,
+                    payload={
+                        "action_type": action_type,
+                        "action": self._redact_action_payload(normalized_action),
+                        "error": str(exc),
+                    },
+                )
+                raise
+            emitter.emit(
+                EventType.ACTION_COMPLETED,
+                run_id=run.id,
+                step_id=step_model.id,
+                payload={
+                    "action_type": action_type,
+                    "action": self._redact_action_payload(normalized_action),
+                    "result": self._summarize_action_result(result),
+                },
             )
             results.append({"type": action_type, **result})
         return results
@@ -873,7 +866,90 @@ class SequentialExecutor:
         parsed = self._parse_json_object(llm_content)
         if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
             return [item for item in parsed["actions"] if isinstance(item, dict)]
+        legacy_actions = self._extract_legacy_tool_calls(llm_content)
+        if legacy_actions:
+            return legacy_actions
         return []
+
+    def _extract_legacy_tool_calls(self, llm_content: str) -> list[dict[str, Any]]:
+        text = (llm_content or "").strip()
+        if "<tool_call>" not in text:
+            return []
+
+        actions: list[dict[str, Any]] = []
+        blocks = re.findall(
+            r"<tool_call>\s*<function=(?P<function>[^>]+)>\s*(?P<body>[\s\S]*?)</function>\s*</tool_call>",
+            text,
+            flags=re.IGNORECASE,
+        )
+        for function_name, body in blocks:
+            params = {
+                name.strip(): value.strip()
+                for name, value in re.findall(
+                    r"<parameter=(?P<name>[^>]+)>\s*(?P<value>[\s\S]*?)</parameter>",
+                    body,
+                    flags=re.IGNORECASE,
+                )
+            }
+            actions.append({"type": function_name.strip(), **params})
+        return actions
+
+    def _rewrite_declared_action_for_runtime(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        action: dict[str, Any],
+        llm_content: str,
+        prior_outputs: list[str],
+    ) -> dict[str, Any]:
+        normalized = dict(action)
+        action_type = self._normalize_action_type(normalized)
+        if action_type != "system.file.read":
+            return normalized
+
+        raw_path = str(normalized.get("path", "")).strip()
+        if not raw_path:
+            return normalized
+
+        repo_ref = self._extract_github_repo_ref(
+            run.user_task,
+            step_model.instruction,
+            llm_content,
+            *prior_outputs,
+        )
+        if not repo_ref:
+            return normalized
+        owner, repo = repo_ref
+
+        if raw_path in {repo, f"{owner}/{repo}", f"https://github.com/{owner}/{repo}"}:
+            return {
+                "type": "github.repo.read",
+                "repository": f"{owner}/{repo}",
+            }
+        return normalized
+
+    def _redact_action_payload(self, action: dict[str, Any]) -> dict[str, Any]:
+        redacted = dict(action)
+        if "content" in redacted and isinstance(redacted["content"], str):
+            redacted["content_preview"] = redacted["content"][:200]
+            redacted["content"] = f"<redacted:{len(redacted['content'])} chars>"
+        if "readme_content" in redacted and isinstance(redacted["readme_content"], str):
+            redacted["readme_content_preview"] = redacted["readme_content"][:200]
+            redacted["readme_content"] = f"<redacted:{len(redacted['readme_content'])} chars>"
+        return redacted
+
+    def _summarize_action_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        summary: dict[str, Any] = {}
+        for key, value in result.items():
+            if key in {"readme_preview"} and isinstance(value, str):
+                summary[key] = value[:300]
+                continue
+            if isinstance(value, str) and len(value) > 500:
+                summary[key] = f"{value[:500]}...[truncated]"
+                continue
+            summary[key] = value
+        return summary
 
     def _normalize_action_type(self, action: dict[str, Any]) -> str:
         raw_type = action.get("type") or action.get("action")
@@ -1584,6 +1660,266 @@ class SequentialExecutor:
         except OSError:
             return False
 
+    def _persist_named_artifact_file(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        filename: str,
+        content: str,
+    ) -> tuple[str, bool]:
+        settings = get_settings()
+        base_dir = settings.artifacts_dir.resolve()
+        relative = Path("runs") / run_id / "steps" / step_id / filename
+        target = (base_dir / relative).resolve()
+
+        if target != base_dir and base_dir not in target.parents:
+            return str(relative), False
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return str(relative), True
+        except OSError:
+            return str(relative), False
+
+    def _record_text_artifact(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        filename: str,
+        content: str,
+        mime_type: str,
+        emitter: EventEmitter | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        path, persisted = self._persist_named_artifact_file(
+            run_id=run_id,
+            step_id=step_id,
+            filename=filename,
+            content=content,
+        )
+        self.session.add(
+            ArtifactModel(
+                id=_uuid(),
+                step_id=step_id,
+                run_id=run_id,
+                path=path,
+                mime_type=mime_type,
+                size_bytes=len(content.encode("utf-8")),
+                metadata_json={"persisted_to_disk": persisted, **(metadata or {})},
+            )
+        )
+        if emitter is not None:
+            emitter.emit(
+                EventType.ARTIFACT_CREATED,
+                run_id=run_id,
+                step_id=step_id,
+                payload={"path": path, "mime_type": mime_type, "persisted_to_disk": persisted},
+            )
+
+    def _record_diagnostic_artifact(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        step_model: StepModel,
+        error: str,
+        llm_contents: list[str],
+        output_data: dict[str, Any],
+        emitter: EventEmitter | None = None,
+    ) -> None:
+        payload = {
+            "error": error,
+            "instruction": step_model.instruction,
+            "llm_turns": llm_contents,
+            "output_data": output_data,
+        }
+        self._record_text_artifact(
+            run_id=run_id,
+            step_id=step_id,
+            filename="error.json",
+            content=json.dumps(payload, ensure_ascii=False, indent=2),
+            mime_type="application/json",
+            emitter=emitter,
+        )
+
+    async def _invoke_agent_turn(
+        self,
+        *,
+        run_id: str,
+        step_model: StepModel,
+        messages: list[Any],
+        agent: AgentSchema,
+        emitter: EventEmitter,
+        budget_guard: BudgetGuard | None,
+        turn_index: int,
+        policy_engine: PolicyEngine,
+    ) -> Any:
+        try:
+            resolved_max_tokens = self._resolve_step_max_tokens(agent)
+            response = await self.llm.complete(
+                messages=messages,
+                model=agent.model_profile.model_name,
+                temperature=agent.model_profile.temperature,
+                max_tokens=resolved_max_tokens,
+            )
+        except LLMError as exc:
+            raise ExecutionError(str(exc)) from exc
+        except Exception as exc:
+            raise ExecutionError(str(exc)) from exc
+
+        post_policy = policy_engine.post_check(
+            {
+                "tokens_out": response.usage.tokens_out,
+                "cost": response.usage.cost,
+            }
+        )
+        if not post_policy.allowed:
+            raise ExecutionError("; ".join(post_policy.violations))
+
+        emitter.emit(
+            EventType.LLM_INVOKED,
+            run_id=run_id,
+            step_id=step_model.id,
+            payload={
+                "model": response.model,
+                "tokens_in": response.usage.tokens_in,
+                "tokens_out": response.usage.tokens_out,
+                "cost": response.usage.cost,
+                "turn_index": turn_index + 1,
+            },
+        )
+
+        self.session.add(
+            LedgerEventModel(
+                id=_uuid(),
+                run_id=run_id,
+                step_id=step_model.id,
+                tokens_in=response.usage.tokens_in,
+                tokens_out=response.usage.tokens_out,
+                cost=response.usage.cost,
+                provider=response.usage.provider,
+                model=response.usage.model,
+            )
+        )
+
+        self._record_text_artifact(
+            run_id=run_id,
+            step_id=step_model.id,
+            filename=f"turn-{turn_index + 1}.md",
+            content=response.content,
+            mime_type="text/markdown",
+            emitter=emitter,
+            metadata={"turn_index": turn_index + 1},
+        )
+
+        if budget_guard:
+            budget_status = budget_guard.record_cost(response.usage.cost)
+            if budget_status.alert_level in (BudgetAlertLevel.WARNING, BudgetAlertLevel.CRITICAL):
+                emitter.emit(
+                    EventType.BUDGET_WARNING,
+                    run_id=run_id,
+                    step_id=step_model.id,
+                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                )
+            elif budget_status.alert_level == BudgetAlertLevel.EXCEEDED:
+                emitter.emit(
+                    EventType.BUDGET_EXCEEDED,
+                    run_id=run_id,
+                    step_id=step_model.id,
+                    payload={"spent": budget_status.spent, "budget": budget_status.budget},
+                )
+                raise ExecutionError("Run budget exceeded")
+
+        return response
+
+    def _step_turn_limit(self, *, run: RunModel, agent: AgentSchema, step_model: StepModel) -> int:
+        candidates: list[Any] = [
+            (run.config or {}).get("step_max_turns") if isinstance(run.config, dict) else None,
+            agent.policies.get("max_internal_turns") if isinstance(agent.policies, dict) else None,
+            3,
+        ]
+        for raw in candidates:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return min(value, 10)
+        return 3
+
+    def _should_continue_agent_step_turn(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        step_output: dict[str, Any],
+        llm_content: str,
+        action_results: list[dict[str, Any]],
+    ) -> bool:
+        if not action_results:
+            return False
+
+        if self._extract_readme_content(llm_content, []):
+            return False
+        if "tests_passed" in step_output:
+            return False
+        if step_output.get("pr_created") is True:
+            return False
+
+        action_types = {
+            str(item.get("type", "")).strip()
+            for item in action_results
+            if isinstance(item, dict)
+        }
+        read_only_actions = {
+            "github.repo.read",
+            "system.file.read",
+            "system.network.fetch",
+            "platform.runs.view",
+            "platform.logs.view",
+            "platform.artifacts.view",
+        }
+        if self._is_pull_request_step(step_model.instruction):
+            return True
+        return bool(action_types) and action_types <= read_only_actions and not self._has_substantive_step_result(
+            step_output=step_output,
+            llm_content=llm_content,
+            run_task=run.user_task,
+        )
+
+    def _has_substantive_step_result(
+        self,
+        *,
+        step_output: dict[str, Any],
+        llm_content: str,
+        run_task: str,
+    ) -> bool:
+        meaningful_keys = {
+            key
+            for key, value in step_output.items()
+            if key not in {"content", "summary", "actions", "action_results"} and value not in (None, "", [], {})
+        }
+        if meaningful_keys:
+            return True
+
+        content = (llm_content or "").strip()
+        if self._extract_markdown_from_text(content):
+            return True
+
+        stripped = content.lower()
+        task_text = (run_task or "").strip().lower()
+        return bool(stripped and stripped != task_text and "<tool_call>" not in stripped)
+
+    def _derive_output_summary(self, output_data: dict[str, Any], fallback_content: str) -> str:
+        for key in ("summary", "comment", "content"):
+            value = output_data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:500]
+        return (fallback_content or "").strip()[:500]
+
     async def _get_completed_step_contents(self, run_id: str) -> list[str]:
         result = await self.session.execute(
             select(StepModel)
@@ -2289,8 +2625,10 @@ class SequentialExecutor:
         )
 
     def _event_to_log_level(self, event_type: EventType, payload: dict[str, Any]) -> str:
-        if event_type in (EventType.STEP_FAILED, EventType.BUDGET_EXCEEDED):
+        if event_type in (EventType.STEP_FAILED, EventType.BUDGET_EXCEEDED, EventType.ACTION_FAILED):
             return "error"
+        if event_type == EventType.ACTION_STARTED:
+            return "debug"
         if event_type == EventType.RUN_STATUS_CHANGED:
             status = str(payload.get("status", "")).lower()
             if status in {"failed"}:
@@ -2317,12 +2655,21 @@ class SequentialExecutor:
             return "Step completed"
         if event_type == EventType.STEP_FAILED:
             return f"Step failed: {payload.get('error', 'unknown error')}"
+        if event_type == EventType.ACTION_STARTED:
+            return f"Action started: {payload.get('action_type', 'unknown')}"
+        if event_type == EventType.ACTION_COMPLETED:
+            return f"Action completed: {payload.get('action_type', 'unknown')}"
+        if event_type == EventType.ACTION_FAILED:
+            return f"Action failed: {payload.get('action_type', 'unknown')} ({payload.get('error', 'unknown error')})"
         if event_type == EventType.LLM_INVOKED:
             return (
                 "LLM invoked: "
                 f"{payload.get('model', 'unknown')} "
                 f"(in={payload.get('tokens_in', 0)}, out={payload.get('tokens_out', 0)})"
             )
+        if event_type == EventType.ARTIFACT_CREATED:
+            path = payload.get("path")
+            return f"Artifact created: {path}" if path else "Artifact created"
         return str(event_type)
 
     def _activate_step(self, step_model: StepModel) -> None:

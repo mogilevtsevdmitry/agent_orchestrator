@@ -582,6 +582,25 @@ def test_extract_declared_actions_from_json_payload() -> None:
     assert actions[1]["type"] == "github.repo.read"
 
 
+def test_extract_declared_actions_from_legacy_tool_call_payload() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    actions = executor._extract_declared_actions(
+        {},
+        llm_content=(
+            "<tool_call>\n"
+            "<function=system.file.read>\n"
+            "<parameter=path>\n"
+            "desert-cat-runner-v3\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        ),
+    )
+
+    assert actions == [{"type": "system.file.read", "path": "desert-cat-runner-v3"}]
+
+
 def test_ensure_action_permission_supports_alias_grants() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     agent = _make_agent(tool_grants=["system.read"])
@@ -656,3 +675,76 @@ async def test_execute_run_marks_step_failed_when_declared_action_errors(
     assert run.status == RunStatus.FAILED
     assert step.status == StepStatus.FAILED
     assert "has no permission" in (step.error or "")
+
+
+@pytest.mark.asyncio
+async def test_execute_run_pr_step_supports_legacy_tool_call_then_final_pr(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    run.user_task = (
+        "необходимо создать readme.md по проекту "
+        "https://github.com/mogilevtsevdmitry/desert-cat-runner-v3 и создать pull request"
+    )
+    step = _make_step(
+        instruction="необходимо создать readme.md по проекту https://github.com/mogilevtsevdmitry/desert-cat-runner-v3 и создать pull request"
+    )
+    agents = {
+        "developer": _make_agent(
+            tool_grants=["github.repo.read", "github.pr.create"],
+        )
+    }
+    llm_service.complete = AsyncMock(
+        side_effect=[
+            _make_llm_response(
+                "<tool_call>\n"
+                "<function=system.file.read>\n"
+                "<parameter=path>\n"
+                "desert-cat-runner-v3\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>"
+            ),
+            _make_llm_response('{"summary":"done","readme_md":"# desert-cat-runner-v3\\n\\nREADME body"}'),
+        ]
+    )
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(
+            executor,
+            "_get_latest_github_connection",
+            AsyncMock(return_value=MagicMock(scope="", access_token="token")),
+        ),
+        patch.object(
+            executor,
+            "_action_github_repo_read",
+            AsyncMock(return_value={"success": True, "repository": "mogilevtsevdmitry/desert-cat-runner-v3"}),
+        ) as repo_read,
+        patch.object(
+            executor,
+            "_create_github_pr",
+            AsyncMock(
+                return_value={
+                    "pr_created": True,
+                    "pr_url": "https://github.com/mogilevtsevdmitry/desert-cat-runner-v3/pull/1",
+                    "pr_number": 1,
+                    "branch_name": "ao/run-step-0",
+                    "repository": "mogilevtsevdmitry/desert-cat-runner-v3",
+                }
+            ),
+        ) as create_pr,
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.COMPLETED
+    assert step.status == StepStatus.COMPLETED
+    assert step.output_data["pr_created"] is True
+    assert llm_service.complete.await_count == 2
+    repo_read.assert_awaited_once()
+    create_pr.assert_awaited_once()

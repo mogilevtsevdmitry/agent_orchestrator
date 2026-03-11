@@ -130,7 +130,11 @@ class ContextBuilder:
 
         return (
             "If real side effects are required, return STRICT JSON object with optional "
-            "`actions` array. Example:\n"
+            "`actions` array. Do not emit XML-like `<tool_call>` blocks. "
+            "For GitHub repositories, use `github.repo.read` instead of `system.file.read`. "
+            "If you read data first, continue within the same step and then return the final result. "
+            "For Pull Request tasks, include README markdown in `readme_md` or in "
+            "`github.pr.create.readme_content`. Example:\n"
             "{\"summary\":\"...\",\"actions\":[...]}\n"
             "Allowed action objects for this agent:\n"
             + "\n".join(available_actions)
