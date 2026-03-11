@@ -601,6 +601,37 @@ def test_extract_declared_actions_from_legacy_tool_call_payload() -> None:
     assert actions == [{"type": "system.file.read", "path": "desert-cat-runner-v3"}]
 
 
+def test_extract_declared_actions_from_last_json_block_with_actions() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    actions = executor._extract_declared_actions(
+        {},
+        llm_content=(
+            "# Review\n\n"
+            "```json\n"
+            "[{\"path\":\"README.md\",\"line\":21}]\n"
+            "```\n\n"
+            "```json\n"
+            "{\n"
+            '  "summary": "Review complete",\n'
+            '  "actions": [\n'
+            '    {"type":"github.pr.comment","repository":"owner/repo","pr_number":3,"body":"Please fix README"}\n'
+            "  ]\n"
+            "}\n"
+            "```"
+        ),
+    )
+
+    assert actions == [
+        {
+            "type": "github.pr.comment",
+            "repository": "owner/repo",
+            "pr_number": 3,
+            "body": "Please fix README",
+        }
+    ]
+
+
 def test_build_internal_turn_guidance_blocks_repeated_repo_read() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     run = _make_run()

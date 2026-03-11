@@ -893,12 +893,32 @@ class SequentialExecutor:
             if normalized:
                 return normalized
 
-        parsed = self._parse_json_object(llm_content)
-        if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
-            return [item for item in parsed["actions"] if isinstance(item, dict)]
+        json_actions = self._extract_actions_from_json_candidates(llm_content)
+        if json_actions:
+            return json_actions
         legacy_actions = self._extract_legacy_tool_calls(llm_content)
         if legacy_actions:
             return legacy_actions
+        return []
+
+    def _extract_actions_from_json_candidates(self, text: str) -> list[dict[str, Any]]:
+        candidates: list[str] = []
+        stripped = (text or "").strip()
+        if stripped:
+            candidates.append(stripped)
+
+        fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text or "", flags=re.IGNORECASE)
+        candidates.extend(block.strip() for block in fenced_blocks if block.strip())
+
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("actions"), list):
+                normalized = [item for item in parsed["actions"] if isinstance(item, dict)]
+                if normalized:
+                    return normalized
         return []
 
     def _extract_legacy_tool_calls(self, llm_content: str) -> list[dict[str, Any]]:
