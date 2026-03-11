@@ -465,6 +465,67 @@ def test_extract_agent_output_payload_parses_tests_passed_flag() -> None:
     assert payload["tests_passed"] is False
 
 
+def test_validate_governance_step_output_rejects_plain_text() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(name="Business Architect")
+    step = _make_step(agent_name="Business Architect", instruction="Analyze task")
+
+    with pytest.raises(ExecutionError, match="strict JSON envelope"):
+        executor._validate_governance_step_output(
+            agent=agent,
+            step_model=step,
+            step_output={"content": "just text"},
+            llm_content="just text",
+        )
+
+
+def test_validate_governance_step_output_accepts_valid_envelope() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(name="Tech Lead")
+    step = _make_step(agent_name="Tech Lead", instruction="Analyze task")
+    payload = {
+        "content": '{"version":"agent_result_v1"}',
+        "version": "agent_result_v1",
+        "agent_role": "Tech Lead",
+        "status": "handoff",
+        "summary": "single-agent execution is enough",
+        "result": {"task_type": "implementation"},
+        "decision": {"type": "handoff", "target": {"agent": "Frontend Developer", "mode": "single_agent"}},
+        "actions": [],
+    }
+
+    executor._validate_governance_step_output(
+        agent=agent,
+        step_model=step,
+        step_output=payload,
+        llm_content=payload["content"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_execute_run_fails_when_governance_agent_returns_plain_text(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step(agent_name="Business Architect", instruction="Analyze task")
+    agents = {"Business Architect": _make_agent(name="Business Architect")}
+    llm_service.complete = AsyncMock(return_value=_make_llm_response("analysis in prose"))
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.FAILED
+    assert step.status == StepStatus.FAILED
+    assert "strict JSON envelope" in (step.error or "")
+
+
 def test_extract_manual_blocking_reason_from_qa_comment() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
 

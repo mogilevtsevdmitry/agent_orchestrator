@@ -24,6 +24,7 @@ from apps.api.schemas.responses import (
     StepResponse,
     UsageResponse,
 )
+from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ArtifactModel,
     EventModel,
@@ -32,12 +33,20 @@ from libs.domain.db.models import (
     RunModel,
     StepModel,
 )
-from libs.domain.config import get_settings
 from libs.domain.enums import RunStatus, StepStatus
 from libs.domain.tenancy import TenantContext
 from libs.registry.service import AgentRegistryService
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
+
+PRE_ANALYSIS_AGENT_SEQUENCE = ("Business Architect", "Tech Lead")
+NON_EXECUTION_AGENT_NAMES = {
+    "business architect",
+    "tech lead",
+    "sql architect",
+    "sql architector",
+    "senior backend architect",
+}
 
 
 def _run_response(r: RunModel) -> RunResponse:
@@ -95,15 +104,26 @@ async def create_run(
     )
     agents_map = {a.name: a for a in agents}
 
-    # Pick agent
+    # Pick target execution agent
     if body.agent:
         if body.agent not in agents_map:
             raise HTTPException(status_code=400, detail=f"Agent '{body.agent}' not found")
         agent_name = body.agent
     elif agents:
-        agent_name = agents[0].name
+        agent_name = _select_default_execution_agent(agents)
     else:
         raise HTTPException(status_code=400, detail="No enabled agents available in database")
+
+    required_pre_analysis = _required_pre_analysis_agents(agent_name)
+    missing_pre_analysis = [name for name in required_pre_analysis if name not in agents_map]
+    if missing_pre_analysis:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Missing required pre-analysis agents: "
+                + ", ".join(missing_pre_analysis)
+            ),
+        )
 
     if body.idempotency_key:
         stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
@@ -122,20 +142,31 @@ async def create_run(
         user_task=body.user_task,
         idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
-        config=body.config or {},
+        config={
+            **(body.config or {}),
+            "pre_analysis": {
+                "enabled": True,
+                "required_agents": list(required_pre_analysis),
+                "selected_execution_agent": agent_name,
+            },
+        },
         workspace_id=tenant_context.tenant_id if tenant_context else None,
     )
     db.add(run)
 
-    step = StepModel(
-        id=step_id,
-        run_id=run_id,
-        agent_name=agent_name,
-        instruction=body.user_task,
-        order=0,
-        status=StepStatus.PENDING,
-    )
-    db.add(step)
+    planned_steps = _build_run_steps(user_task=body.user_task, target_agent=agent_name)
+    for order, planned_step in enumerate(planned_steps):
+        step = StepModel(
+            id=step_id if order == 0 else str(uuid.uuid4()),
+            run_id=run_id,
+            agent_name=planned_step["agent_name"],
+            instruction=planned_step["instruction"],
+            title=planned_step["title"],
+            order=order,
+            status=StepStatus.PENDING,
+            input_data=planned_step["input_data"],
+        )
+        db.add(step)
 
     try:
         await db.commit()
@@ -162,6 +193,104 @@ async def create_run(
     await db.refresh(run)
 
     return _run_response(run)
+
+
+def _normalize_agent_name(value: str) -> str:
+    return " ".join(value.strip().lower().split())
+
+
+def _is_non_execution_agent(name: str) -> bool:
+    return _normalize_agent_name(name) in NON_EXECUTION_AGENT_NAMES
+
+
+def _select_default_execution_agent(agents: list) -> str:
+    for agent in agents:
+        if not _is_non_execution_agent(agent.name):
+            return agent.name
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "No enabled execution agents available. "
+            "Add at least one non-governance agent or specify the agent explicitly."
+        ),
+    )
+
+
+def _required_pre_analysis_agents(target_agent: str) -> list[str]:
+    normalized_target = _normalize_agent_name(target_agent)
+    required: list[str] = []
+    for agent_name in PRE_ANALYSIS_AGENT_SEQUENCE:
+        normalized_name = _normalize_agent_name(agent_name)
+        if normalized_name == normalized_target:
+            required.append(agent_name)
+            break
+        required.append(agent_name)
+    return required
+
+
+def _build_run_steps(*, user_task: str, target_agent: str) -> list[dict[str, object]]:
+    steps: list[dict[str, object]] = []
+    required_pre_analysis = _required_pre_analysis_agents(target_agent)
+
+    for agent_name in required_pre_analysis:
+        steps.append(
+            {
+                "agent_name": agent_name,
+                "title": _pre_analysis_step_title(agent_name),
+                "instruction": _pre_analysis_instruction(agent_name, user_task),
+                "input_data": {
+                    "phase": "pre_analysis",
+                    "source_task": user_task,
+                    "required_contract": "agent_result_v1",
+                },
+            }
+        )
+
+    if _normalize_agent_name(target_agent) not in {
+        _normalize_agent_name(name) for name in required_pre_analysis
+    }:
+        steps.append(
+            {
+                "agent_name": target_agent,
+                "title": "Execution",
+                "instruction": user_task,
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": user_task,
+                    "pre_analysis_required": True,
+                },
+            }
+        )
+
+    return steps
+
+
+def _pre_analysis_step_title(agent_name: str) -> str:
+    if _normalize_agent_name(agent_name) == "business architect":
+        return "Business Analysis"
+    if _normalize_agent_name(agent_name) == "tech lead":
+        return "Technical Analysis"
+    return "Pre-analysis"
+
+
+def _pre_analysis_instruction(agent_name: str, user_task: str) -> str:
+    normalized = _normalize_agent_name(agent_name)
+    if normalized == "business architect":
+        prefix = (
+            "Проведи обязательный предварительный бизнес-анализ задачи. "
+            "Сформируй структурированный intake, границы задачи, риски, критерии готовности "
+            "и передай результат техническому директору строго в JSON-контракте agent_result_v1."
+        )
+    elif normalized == "tech lead":
+        prefix = (
+            "На основе исходной задачи и результата Business Architect выполни обязательный "  # noqa: RUF001
+            "технический анализ. Определи минимально необходимую стратегию исполнения, "
+            "нужен ли один исполнитель или pipeline, и подготовь handoff исполнителю "
+            "строго в JSON-контракте agent_result_v1."
+        )
+    else:
+        prefix = "Проведи предварительный анализ задачи строго в JSON-контракте agent_result_v1."
+    return f"{prefix}\n\nИсходная задача:\n{user_task}"  # noqa: RUF001
 
 
 @router.get("", response_model=list[RunResponse])

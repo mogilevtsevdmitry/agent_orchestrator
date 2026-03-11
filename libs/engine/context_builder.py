@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from libs.registry.loader import load_system_prompt
 from libs.runtime.llm_models import LLMMessage
@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 
 class ContextBuilder:
     """Assembles messages for an LLM call based on agent, step, and prior outputs."""
+
+    GOVERNANCE_AGENT_NAMES: ClassVar[set[str]] = {
+        "business architect",
+        "tech lead",
+        "sql architect",
+        "sql architector",
+        "senior backend architect",
+    }
 
     def build(
         self,
@@ -73,6 +81,9 @@ class ContextBuilder:
 
     @staticmethod
     def _build_action_contract(agent: AgentSchema) -> str:
+        if ContextBuilder._is_governance_agent(agent):
+            return ContextBuilder._build_governance_contract(agent)
+
         grants = set(agent.tool_grants or [])
         available_actions: list[str] = []
 
@@ -142,4 +153,31 @@ class ContextBuilder:
             "Allowed action objects for this agent:\n"
             + "\n".join(available_actions)
             + "\nDo not claim external action success in plain text without a matching action."
+        )
+
+    @staticmethod
+    def _is_governance_agent(agent: AgentSchema) -> bool:
+        labels = {
+            " ".join((agent.name or "").strip().lower().split()),
+            " ".join((agent.role or "").strip().lower().split()),
+        }
+        return any(label in ContextBuilder.GOVERNANCE_AGENT_NAMES for label in labels if label)
+
+    @staticmethod
+    def _build_governance_contract(agent: AgentSchema) -> str:
+        agent_name = agent.name or agent.role or "governance agent"
+        return (
+            f"{agent_name} must return ONLY a strict JSON object in `agent_result_v1` format. "
+            "No markdown, no prose outside JSON, no fenced code blocks, no XML-like tool calls. "
+            "This is a governance/pre-analysis step: `actions` must always be an empty array. "
+            "Use this exact shape:\n"
+            "{"
+            '"version":"agent_result_v1",'
+            f'"agent_role":"{agent_name}",'
+            '"status":"success|blocked|needs_retry|failed|handoff",'
+            '"summary":"...",'
+            '"result":{"task_type":"...","scope":"...","constraints":[],"acceptance_criteria":[],"risks":[]},'
+            '"decision":{"type":"handoff|complete_step|blocked|needs_retry|fail_step","target":{"agent":"...","mode":"single_agent|pipeline","reason":"..."}},"actions":[]'
+            "}\n"
+            "If information is missing, reflect it in `result` and `decision`, but still stay inside the JSON envelope."
         )

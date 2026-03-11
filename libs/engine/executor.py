@@ -9,7 +9,7 @@ import re
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import httpx
 from sqlalchemy import select
@@ -46,6 +46,14 @@ if TYPE_CHECKING:
 
 class SequentialExecutor:
     """Executes pipeline steps sequentially."""
+
+    GOVERNANCE_AGENT_NAMES: ClassVar[set[str]] = {
+        "business architect",
+        "tech lead",
+        "sql architect",
+        "sql architector",
+        "senior backend architect",
+    }
 
     def __init__(
         self,
@@ -711,6 +719,12 @@ class SequentialExecutor:
                 llm_contents.append(response.content)
 
                 step_output = self._extract_agent_output_payload(response.content)
+                self._validate_governance_step_output(
+                    agent=agent,
+                    step_model=step_model,
+                    step_output=step_output,
+                    llm_content=response.content,
+                )
                 action_results = await self._execute_declared_actions(
                     run=run,
                     step_model=step_model,
@@ -2501,6 +2515,124 @@ class SequentialExecutor:
             payload["comment"] = comment_match.group(1).strip()
 
         return payload
+
+    def _validate_governance_step_output(
+        self,
+        *,
+        agent: AgentSchema,
+        step_model: StepModel,
+        step_output: dict[str, Any],
+        llm_content: str,
+    ) -> None:
+        if not self._is_governance_agent(agent):
+            return
+
+        envelope = self._extract_governance_envelope(step_output, llm_content)
+        if envelope is None:
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must return strict JSON envelope "
+                "agent_result_v1. Plain text responses are not allowed."
+            )
+
+        missing_keys = [
+            key
+            for key in ("version", "agent_role", "status", "summary", "result", "decision", "actions")
+            if key not in envelope
+        ]
+        if missing_keys:
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' returned invalid agent_result_v1: "
+                f"missing keys: {', '.join(missing_keys)}"
+            )
+
+        if envelope.get("version") != "agent_result_v1":
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must set version='agent_result_v1'"
+            )
+
+        status = str(envelope.get("status", "")).strip().lower()
+        if status not in {"success", "blocked", "needs_retry", "failed", "handoff"}:
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' returned unsupported status '{status}'"
+            )
+
+        decision = envelope.get("decision")
+        if not isinstance(decision, dict) or not str(decision.get("type", "")).strip():
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must include decision.type in agent_result_v1"
+            )
+
+        actions = envelope.get("actions")
+        if not isinstance(actions, list):
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must return actions as an array"
+            )
+        if actions:
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' is not allowed to execute actions; actions must be empty"
+            )
+
+        result = envelope.get("result")
+        if not isinstance(result, dict):
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must return result as an object"
+            )
+
+        if not str(envelope.get("summary", "")).strip():
+            raise ExecutionError(
+                f"Governance agent '{step_model.agent_name}' must provide a non-empty summary"
+            )
+
+        if self._normalize_governance_label(step_model.agent_name) == "business architect":
+            target = decision.get("target") if isinstance(decision, dict) else None
+            target_agent = ""
+            if isinstance(target, dict):
+                target_agent = str(target.get("agent", "")).strip()
+            if target_agent and self._normalize_governance_label(target_agent) != "tech lead":
+                raise ExecutionError(
+                    "Business Architect must hand off to Tech Lead in decision.target.agent"
+                )
+
+    def _extract_governance_envelope(
+        self,
+        step_output: dict[str, Any],
+        llm_content: str,
+    ) -> dict[str, Any] | None:
+        if self._is_governance_envelope(step_output):
+            return step_output
+
+        candidates: list[str] = []
+        stripped = (llm_content or "").strip()
+        if stripped:
+            candidates.append(stripped)
+        fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", llm_content or "", flags=re.IGNORECASE)
+        candidates.extend(block.strip() for block in fenced_blocks if block.strip())
+
+        for candidate in candidates:
+            parsed = self._parse_json_object(candidate)
+            if self._is_governance_envelope(parsed):
+                return parsed
+        return None
+
+    def _is_governance_envelope(self, payload: Any) -> bool:
+        return (
+            isinstance(payload, dict)
+            and payload.get("version") == "agent_result_v1"
+            and "decision" in payload
+            and "actions" in payload
+        )
+
+    def _is_governance_agent(self, agent: AgentSchema) -> bool:
+        labels = {
+            self._normalize_governance_label(agent.name),
+            self._normalize_governance_label(agent.role),
+        }
+        return any(label in self.GOVERNANCE_AGENT_NAMES for label in labels if label)
+
+    def _normalize_governance_label(self, value: str | None) -> str:
+        if not value:
+            return ""
+        return " ".join(value.strip().lower().split())
 
     def _parse_json_object(self, text: str) -> dict[str, Any] | None:
         candidate = text

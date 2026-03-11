@@ -8,12 +8,15 @@ from libs.engine.context_builder import ContextBuilder
 
 def _make_agent(
     *,
+    name: str = "agent",
+    role: str = "",
     system_prompt: str = "",
     root_path: str = "",
     tool_grants: list[str] | None = None,
 ) -> AgentSchema:
     return AgentSchema(
-        name="agent",
+        name=name,
+        role=role,
         model_profile=ModelProfile(),
         system_prompt=system_prompt,
         root_path=root_path,
@@ -55,3 +58,13 @@ def test_includes_action_contract_when_tool_grants_present() -> None:
 
     assert any("actions" in message.content for message in messages)
     assert any("github.pr.create" in message.content for message in messages)
+
+
+def test_governance_agent_gets_strict_json_contract_without_actions() -> None:
+    agent = _make_agent(name="Business Architect")
+    step = StepSchema(run_id="run-1", instruction="Analyze task")
+
+    messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
+
+    assert any("agent_result_v1" in message.content for message in messages)
+    assert any("actions` must always be an empty array" in message.content for message in messages)

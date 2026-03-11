@@ -5,10 +5,10 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 from apps.api.main import app
 from libs.domain.config import Settings
@@ -20,6 +20,10 @@ from libs.domain.db.models import (
     StepModel,
 )
 from libs.registry.service import AgentRegistryService
+
+if TYPE_CHECKING:
+    from httpx import AsyncClient
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def _seed_run(db: AsyncSession, status: str = "running") -> tuple[str, str]:
@@ -44,6 +48,12 @@ async def _seed_agent(db: AsyncSession, name: str = "runtime-agent") -> str:
         enabled=True,
     )
     return agent.name
+
+
+async def _seed_pre_analysis_stack(db: AsyncSession, execution_agent: str = "Frontend Developer") -> None:
+    await _seed_agent(db, "Business Architect")
+    await _seed_agent(db, "Tech Lead")
+    await _seed_agent(db, execution_agent)
 
 
 def _override_db(db_session):
@@ -80,17 +90,26 @@ class TestCreateRunOrchestration:
     async def test_create_run_queues_execution(self, api_client: AsyncClient, db_session: AsyncSession):
         _override_db(db_session)
         _override_config_with_examples()
-        await _seed_agent(db_session)
+        await _seed_pre_analysis_stack(db_session)
 
         resp = await api_client.post("/api/v1/runs", json={"user_task": "Implement feature"})
         assert resp.status_code == 201
         data = resp.json()
         assert data["status"] == "ready"
 
+        steps = (
+            await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == [
+            "Business Architect",
+            "Tech Lead",
+            "Frontend Developer",
+        ]
+
     async def test_create_run_idempotency_key(self, api_client: AsyncClient, db_session: AsyncSession):
         _override_db(db_session)
         _override_config_with_examples()
-        await _seed_agent(db_session)
+        await _seed_pre_analysis_stack(db_session)
 
         payload = {"user_task": "Build report", "idempotency_key": "run-create-123"}
         first = await api_client.post("/api/v1/runs", json=payload)
@@ -99,6 +118,26 @@ class TestCreateRunOrchestration:
         assert first.status_code == 201
         assert second.status_code == 201
         assert first.json()["id"] == second.json()["id"]
+
+    async def test_create_run_with_explicit_governance_agent_stops_at_that_step(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_pre_analysis_stack(db_session)
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={"user_task": "Analyze task", "agent": "Tech Lead"},
+        )
+
+        assert resp.status_code == 201
+        steps = (
+            await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
 
 
 # ── Tenant isolation for runs ────────────────────────
@@ -174,7 +213,7 @@ class TestRetryRun:
 class TestReplanRun:
 
     async def test_replan_completed_run(self, api_client: AsyncClient, db_session: AsyncSession):
-        run_id, step_id = await _seed_run(db_session, status="completed")
+        run_id, _step_id = await _seed_run(db_session, status="completed")
         _override_db(db_session)
 
         resp = await api_client.post(f"/api/v1/runs/{run_id}/replan")
