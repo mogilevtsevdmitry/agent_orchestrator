@@ -13,6 +13,7 @@ interface DirectoryPickerDialogProps {
   value: string;
   onSelect: (path: string) => void;
   title?: string;
+  allowManualInput?: boolean;
 }
 
 export function DirectoryPickerDialog({
@@ -21,6 +22,7 @@ export function DirectoryPickerDialog({
   value,
   onSelect,
   title,
+  allowManualInput = true,
 }: DirectoryPickerDialogProps) {
   const { t } = useTranslation();
   const [browsePath, setBrowsePath] = useState(value || "");
@@ -70,23 +72,24 @@ export function DirectoryPickerDialog({
             <X className="h-4 w-4" />
           </Dialog.Close>
 
-          {/* Manual path input */}
-          <form onSubmit={handleManualGo} className="flex gap-2 mb-3">
-            <input
-              type="text"
-              value={manualInput || currentPath}
-              onChange={(e) => setManualInput(e.target.value)}
-              onFocus={() => { if (!manualInput) setManualInput(currentPath); }}
-              className="flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
-              placeholder={t("directoryPicker.manualPlaceholder")}
-            />
-            <button
-              type="submit"
-              className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-muted transition-colors"
-            >
-              {t("directoryPicker.go")}
-            </button>
-          </form>
+          {allowManualInput && (
+            <form onSubmit={handleManualGo} className="flex gap-2 mb-3">
+              <input
+                type="text"
+                value={manualInput || currentPath}
+                onChange={(e) => setManualInput(e.target.value)}
+                onFocus={() => { if (!manualInput) setManualInput(currentPath); }}
+                className="flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                placeholder={t("directoryPicker.manualPlaceholder")}
+              />
+              <button
+                type="submit"
+                className="rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-muted transition-colors"
+              >
+                {t("directoryPicker.go")}
+              </button>
+            </form>
+          )}
 
           {/* Breadcrumbs */}
           <div className="flex items-center gap-0.5 text-xs text-muted-foreground mb-2 min-h-[20px] flex-wrap">
@@ -191,6 +194,9 @@ interface DirectoryPickerInputProps {
   onChange: (value: string) => void;
   placeholder?: string;
   required?: boolean;
+  allowManualInput?: boolean;
+  readOnly?: boolean;
+  dialogTitle?: string;
 }
 
 export function DirectoryPickerInput({
@@ -198,6 +204,9 @@ export function DirectoryPickerInput({
   onChange,
   placeholder,
   required,
+  allowManualInput = true,
+  readOnly = false,
+  dialogTitle,
 }: DirectoryPickerInputProps) {
   const { t } = useTranslation();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -210,6 +219,7 @@ export function DirectoryPickerInput({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           required={required}
+          readOnly={readOnly}
           className="flex-1 rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
           placeholder={placeholder}
         />
@@ -227,6 +237,8 @@ export function DirectoryPickerInput({
         onOpenChange={setPickerOpen}
         value={value}
         onSelect={onChange}
+        title={dialogTitle}
+        allowManualInput={allowManualInput}
       />
     </>
   );

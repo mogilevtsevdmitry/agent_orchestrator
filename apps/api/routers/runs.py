@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select, update
@@ -28,13 +31,16 @@ from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ArtifactModel,
     EventModel,
+    GitHubConnectionModel,
     LedgerEventModel,
     LogEventModel,
     RunModel,
     StepModel,
+    WorkspaceModel,
 )
 from libs.domain.enums import RunStatus, StepStatus
 from libs.domain.tenancy import TenantContext
+from libs.github.service import GitHubConnectionService
 from libs.registry.service import AgentRegistryService
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
@@ -97,11 +103,17 @@ async def create_run(
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
     registry = AgentRegistryService(db)
-    workspace_filter = tenant_context.tenant_id if tenant_context else None
+    effective_workspace_id = tenant_context.tenant_id if tenant_context else body.workspace_id
+    workspace_filter = effective_workspace_id
     agents = await registry.list_runtime_agents(
         enabled_only=True,
         workspace_id=workspace_filter,
     )
+    if workspace_filter and not agents:
+        agents = await registry.list_runtime_agents(
+            enabled_only=True,
+            workspace_id=None,
+        )
     agents_map = {a.name: a for a in agents}
 
     # Pick target execution agent
@@ -127,8 +139,8 @@ async def create_run(
 
     if body.idempotency_key:
         stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
-        if tenant_context:
-            stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+        if effective_workspace_id:
+            stmt = stmt.where(RunModel.workspace_id == effective_workspace_id)
         existing = await db.execute(stmt)
         run = existing.scalar_one_or_none()
         if run:
@@ -136,10 +148,17 @@ async def create_run(
 
     run_id = str(uuid.uuid4())
     step_id = str(uuid.uuid4())
+    effective_user_task, execution_context = await _prepare_run_bootstrap(
+        body=body,
+        db=db,
+        run_id=run_id,
+        first_step_id=step_id,
+        workspace_id=effective_workspace_id,
+    )
 
     run = RunModel(
         id=run_id,
-        user_task=body.user_task,
+        user_task=effective_user_task,
         idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
         config={
@@ -149,12 +168,17 @@ async def create_run(
                 "required_agents": list(required_pre_analysis),
                 "selected_execution_agent": agent_name,
             },
+            **execution_context,
         },
-        workspace_id=tenant_context.tenant_id if tenant_context else None,
+        workspace_id=effective_workspace_id,
     )
     db.add(run)
 
-    planned_steps = _build_run_steps(user_task=body.user_task, target_agent=agent_name)
+    planned_steps = _build_run_steps(
+        user_task=effective_user_task,
+        target_agent=agent_name,
+        execution_context=execution_context,
+    )
     for order, planned_step in enumerate(planned_steps):
         step = StepModel(
             id=step_id if order == 0 else str(uuid.uuid4()),
@@ -174,8 +198,8 @@ async def create_run(
         await db.rollback()
         if body.idempotency_key:
             stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
-            if tenant_context:
-                stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+            if effective_workspace_id:
+                stmt = stmt.where(RunModel.workspace_id == effective_workspace_id)
             existing = await db.execute(stmt)
             run = existing.scalar_one_or_none()
             if run:
@@ -228,9 +252,15 @@ def _required_pre_analysis_agents(target_agent: str) -> list[str]:
     return required
 
 
-def _build_run_steps(*, user_task: str, target_agent: str) -> list[dict[str, object]]:
+def _build_run_steps(
+    *,
+    user_task: str,
+    target_agent: str,
+    execution_context: dict[str, object] | None = None,
+) -> list[dict[str, object]]:
     steps: list[dict[str, object]] = []
     required_pre_analysis = _required_pre_analysis_agents(target_agent)
+    base_context = execution_context or {}
 
     for agent_name in required_pre_analysis:
         steps.append(
@@ -242,6 +272,7 @@ def _build_run_steps(*, user_task: str, target_agent: str) -> list[dict[str, obj
                     "phase": "pre_analysis",
                     "source_task": user_task,
                     "required_contract": "agent_result_v1",
+                    **base_context,
                 },
             }
         )
@@ -258,6 +289,7 @@ def _build_run_steps(*, user_task: str, target_agent: str) -> list[dict[str, obj
                     "phase": "execution",
                     "source_task": user_task,
                     "pre_analysis_required": True,
+                    **base_context,
                 },
             }
         )
@@ -291,6 +323,238 @@ def _pre_analysis_instruction(agent_name: str, user_task: str) -> str:
     else:
         prefix = "Проведи предварительный анализ задачи строго в JSON-контракте agent_result_v1."
     return f"{prefix}\n\nИсходная задача:\n{user_task}"  # noqa: RUF001
+
+
+async def _prepare_run_bootstrap(
+    *,
+    body: CreateRunRequest,
+    db: AsyncSession,
+    run_id: str,
+    first_step_id: str,
+    workspace_id: str | None,
+) -> tuple[str, dict[str, object]]:
+    task_text = body.user_task.strip()
+    execution_context: dict[str, object] = {}
+
+    input_files = _normalize_input_files(
+        body,
+        db=db,
+        run_id=run_id,
+        first_step_id=first_step_id,
+    )
+    if input_files:
+        execution_context["input_files"] = input_files
+        task_text = _merge_task_with_input_files(task_text, input_files)
+
+    if body.project_source:
+        project_context = await _prepare_project_source(
+            body=body,
+            db=db,
+            run_id=run_id,
+            workspace_id=workspace_id,
+        )
+        execution_context["project_context"] = project_context
+
+    return task_text.strip(), execution_context
+
+
+def _normalize_input_files(
+    body: CreateRunRequest,
+    *,
+    db: AsyncSession,
+    run_id: str,
+    first_step_id: str,
+) -> list[dict[str, object]]:
+    files: list[dict[str, object]] = []
+    for item in body.input_files:
+        filename = Path(item.name).name.strip()
+        if not filename:
+            continue
+        persisted = _persist_run_input_file(
+            run_id=run_id,
+            step_id=first_step_id,
+            filename=filename,
+            content=item.content,
+        )
+        db.add(
+            ArtifactModel(
+                id=str(uuid.uuid4()),
+                run_id=run_id,
+                step_id=first_step_id,
+                path=persisted,
+                mime_type=item.mime_type or "text/plain",
+                size_bytes=len(item.content.encode("utf-8")),
+                metadata_json={"kind": "run_input"},
+                tags=["input"],
+            )
+        )
+        files.append(
+            {
+                "name": filename,
+                "mime_type": item.mime_type or "text/plain",
+                "content": item.content,
+                "artifact_path": persisted,
+            }
+        )
+    return files
+
+
+def _merge_task_with_input_files(task_text: str, input_files: list[dict[str, object]]) -> str:
+    sections: list[str] = []
+    if task_text:
+        sections.append(task_text)
+    for file_meta in input_files:
+        name = str(file_meta.get("name", "")).strip()
+        content = str(file_meta.get("content", "")).strip()
+        if not content:
+            continue
+        sections.append(f"Вложенный файл `{name}`:\n\n{content}")
+    return "\n\n---\n\n".join(section for section in sections if section).strip()
+
+
+def _persist_run_input_file(
+    *,
+    run_id: str,
+    step_id: str,
+    filename: str,
+    content: str,
+) -> str:
+    settings = get_settings()
+    base_dir = settings.artifacts_dir.resolve()
+    relative = Path("runs") / run_id / "inputs" / filename
+    target = (base_dir / relative).resolve()
+    if target != base_dir and base_dir not in target.parents:
+        raise HTTPException(status_code=400, detail=f"Invalid input filename '{filename}'")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return str(relative)
+
+
+async def _prepare_project_source(
+    *,
+    body: CreateRunRequest,
+    db: AsyncSession,
+    run_id: str,
+    workspace_id: str | None,
+) -> dict[str, object]:
+    if not workspace_id:
+        raise HTTPException(status_code=400, detail="workspace_id is required for project source")
+    workspace = await _get_workspace_or_400(db, workspace_id)
+    source = body.project_source
+    if not source:
+        return {}
+    workspace_root = Path(workspace.root_directory).expanduser().resolve()
+    if source.type == "local_path":
+        resolved = _resolve_workspace_local_path(workspace_root, source.local_path or "", must_exist=True)
+        if not resolved.is_dir():
+            raise HTTPException(status_code=400, detail="Selected local project path must be a directory")
+        return {
+            "source_type": "local_path",
+            "workspace_id": workspace.id,
+            "project_root": str(resolved.relative_to(workspace_root)),
+            "working_directory": str(resolved.relative_to(workspace_root)),
+        }
+
+    connection = await _get_github_connection_or_400(db, source.connection_id or "")
+    repository = str(source.repository_full_name or "").strip()
+    local_root = workspace_root / "projects" / repository.replace("/", "__") / run_id
+    branch_name = str(source.branch_name or _build_run_branch_name(run_id)).strip()
+    await _clone_github_repository(
+        connection=connection,
+        repository=repository,
+        target_dir=local_root,
+        branch_name=branch_name,
+    )
+    return {
+        "source_type": "github_repo",
+        "workspace_id": workspace.id,
+        "repository_full_name": repository,
+        "project_root": str(local_root.relative_to(workspace_root)),
+        "working_directory": str(local_root.relative_to(workspace_root)),
+        "branch_name": branch_name,
+        "connection_id": connection.id,
+    }
+
+
+async def _get_workspace_or_400(db: AsyncSession, workspace_id: str) -> WorkspaceModel:
+    result = await db.execute(select(WorkspaceModel).where(WorkspaceModel.id == workspace_id))
+    workspace = result.scalar_one_or_none()
+    if not workspace:
+        raise HTTPException(status_code=400, detail=f"Workspace '{workspace_id}' not found")
+    if not workspace.root_directory:
+        raise HTTPException(status_code=400, detail="Workspace has no root_directory configured")
+    return workspace
+
+
+async def _get_github_connection_or_400(db: AsyncSession, connection_id: str) -> GitHubConnectionModel:
+    service = GitHubConnectionService(db, get_settings())
+    connection = await service.get(connection_id)
+    if not connection:
+        raise HTTPException(status_code=400, detail="GitHub connection not found")
+    return connection
+
+
+def _resolve_workspace_local_path(workspace_root: Path, raw_path: str, *, must_exist: bool) -> Path:
+    candidate = Path((raw_path or "").strip()).expanduser()
+    if not candidate.is_absolute():
+        candidate = workspace_root / candidate
+    resolved = candidate.resolve()
+    if resolved != workspace_root and workspace_root not in resolved.parents:
+        raise HTTPException(status_code=400, detail="Local project path must stay within workspace root")
+    if must_exist and not resolved.exists():
+        raise HTTPException(status_code=400, detail=f"Local project path does not exist: {resolved}")
+    return resolved
+
+
+def _build_run_branch_name(run_id: str) -> str:
+    return f"ao/run-{run_id.split('-', 1)[0]}"
+
+
+async def _clone_github_repository(
+    *,
+    connection: GitHubConnectionModel,
+    repository: str,
+    target_dir: Path,
+    branch_name: str,
+) -> None:
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    clone_url = _build_authenticated_clone_url(connection, repository)
+    await _run_command(
+        ["git", "clone", clone_url, str(target_dir)],
+        error_prefix=f"Failed to clone GitHub repository {repository}",
+    )
+    await _run_command(
+        ["git", "-C", str(target_dir), "remote", "set-url", "origin", f"https://github.com/{repository}.git"],
+        error_prefix="Failed to sanitize cloned repository remote",
+    )
+    await _run_command(
+        ["git", "-C", str(target_dir), "checkout", "-b", branch_name],
+        error_prefix=f"Failed to create work branch '{branch_name}'",
+    )
+
+
+def _build_authenticated_clone_url(connection: GitHubConnectionModel, repository: str) -> str:
+    login = quote(connection.login or "oauth", safe="")
+    token = quote(connection.access_token, safe="")
+    return f"https://{login}:{token}@github.com/{repository}.git"
+
+
+async def _run_command(args: list[str], *, error_prefix: str) -> None:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        error_text = stderr.decode("utf-8", errors="replace").strip() or stdout.decode(
+            "utf-8",
+            errors="replace",
+        ).strip()
+        raise HTTPException(status_code=400, detail=f"{error_prefix}: {error_text or 'unknown error'}")
 
 
 @router.get("", response_model=list[RunResponse])

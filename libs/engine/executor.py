@@ -669,6 +669,7 @@ class SequentialExecutor:
             run_id=run_id,
             agent_name=step_model.agent_name,
             instruction=step_model.instruction,
+            input_data=step_model.input_data or {},
         )
         knowledge_context = await self._retrieve_knowledge_context(
             run=run,
@@ -1605,7 +1606,7 @@ class SequentialExecutor:
 
         workspace_root = await self._get_workspace_root_for_run(run)
         cwd_raw = str(action.get("cwd", "")).strip()
-        cwd = workspace_root
+        cwd = self._get_project_base_dir(run=run, workspace_root=workspace_root)
         if cwd_raw:
             cwd = await self._resolve_workspace_path(run=run, raw_path=cwd_raw, must_exist=True)
             if not cwd.is_dir():
@@ -1781,12 +1782,26 @@ class SequentialExecutor:
     ) -> Path:
         workspace_root = await self._get_workspace_root_for_run(run)
         candidate = Path(raw_path)
-        resolved = (workspace_root / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+        base_dir = self._get_project_base_dir(run=run, workspace_root=workspace_root)
+        resolved = (base_dir / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
         if resolved != workspace_root and workspace_root not in resolved.parents:
             raise ExecutionError(f"Path '{raw_path}' is outside workspace root")
         if must_exist and not resolved.exists():
             raise ExecutionError(f"Path does not exist: {resolved}")
         return resolved
+
+    def _get_project_base_dir(self, *, run: RunModel, workspace_root: Path) -> Path:
+        config = run.config if isinstance(run.config, dict) else {}
+        project_context = config.get("project_context")
+        if not isinstance(project_context, dict):
+            return workspace_root
+        working_directory = str(project_context.get("working_directory", "")).strip()
+        if not working_directory:
+            return workspace_root
+        candidate = (workspace_root / working_directory).resolve()
+        if candidate == workspace_root or workspace_root in candidate.parents:
+            return candidate
+        return workspace_root
 
     async def _get_github_connection_or_raise(self) -> GitHubConnectionModel:
         connection = await self._get_latest_github_connection()

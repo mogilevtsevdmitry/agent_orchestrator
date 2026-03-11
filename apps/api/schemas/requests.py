@@ -2,19 +2,57 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class RunInputFile(BaseModel):
+    name: str = Field(min_length=1, max_length=255, description="File name")
+    content: str = Field(description="UTF-8 file content")
+    mime_type: str = Field("text/plain", description="MIME type")
+
+
+class RunProjectSource(BaseModel):
+    type: Literal["local_path", "github_repo"]
+    local_path: str | None = Field(None, description="Local project path within workspace")
+    connection_id: str | None = Field(None, description="GitHub connection ID")
+    repository_full_name: str | None = Field(None, description="Repository full name owner/repo")
+    branch_name: str | None = Field(None, description="Branch name to create for work")
+
+    @model_validator(mode="after")
+    def validate_source(self) -> RunProjectSource:
+        if self.type == "local_path" and not (self.local_path or "").strip():
+            raise ValueError("project_source.local_path is required for local_path")
+        if self.type == "github_repo":
+            if not (self.connection_id or "").strip():
+                raise ValueError("project_source.connection_id is required for github_repo")
+            if not (self.repository_full_name or "").strip():
+                raise ValueError("project_source.repository_full_name is required for github_repo")
+        return self
 
 
 class CreateRunRequest(BaseModel):
-    user_task: str = Field(min_length=1, description="Task description")
+    user_task: str = Field("", description="Task description")
     agent: str | None = Field(None, description="Agent name to use")
+    workspace_id: str | None = Field(None, description="Workspace ID for project-scoped runs")
     idempotency_key: str | None = Field(
         None,
         min_length=1,
         max_length=128,
         description="Idempotency key for safe retries of run creation",
     )
+    input_files: list[RunInputFile] = Field(default_factory=list, description="Additional input files")
+    project_source: RunProjectSource | None = Field(None, description="Project source bootstrap")
     config: dict | None = Field(None, description="Run configuration overrides")
+
+    @model_validator(mode="after")
+    def validate_task_inputs(self) -> CreateRunRequest:
+        if not self.user_task.strip() and not self.input_files:
+            raise ValueError("Either user_task or input_files must be provided")
+        if self.project_source and not (self.workspace_id or "").strip():
+            raise ValueError("workspace_id is required when project_source is provided")
+        return self
 
 
 class ApprovalDecision(BaseModel):

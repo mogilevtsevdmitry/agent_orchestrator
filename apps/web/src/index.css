@@ -107,3 +107,117 @@
       "Helvetica Neue", Arial, sans-serif;
   }
 }
+
+@layer components {
+  .scrollbar-hidden {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .scrollbar-hidden::-webkit-scrollbar {
+    display: none;
+  }
+
+  .markdown-preview {
+    color: hsl(var(--foreground));
+    line-height: 1.75;
+  }
+
+  .markdown-preview > *:first-child {
+    margin-top: 0;
+  }
+
+  .markdown-preview > *:last-child {
+    margin-bottom: 0;
+  }
+
+  .markdown-preview h1,
+  .markdown-preview h2,
+  .markdown-preview h3,
+  .markdown-preview h4 {
+    color: hsl(var(--foreground));
+    font-weight: 700;
+    line-height: 1.2;
+    margin: 1.25rem 0 0.75rem;
+  }
+
+  .markdown-preview h1 {
+    font-size: 1.875rem;
+  }
+
+  .markdown-preview h2 {
+    font-size: 1.5rem;
+  }
+
+  .markdown-preview h3 {
+    font-size: 1.25rem;
+  }
+
+  .markdown-preview p {
+    margin: 0 0 1rem;
+  }
+
+  .markdown-preview ul,
+  .markdown-preview ol {
+    margin: 0 0 1rem;
+    padding-left: 1.5rem;
+  }
+
+  .markdown-preview ul {
+    list-style: disc;
+  }
+
+  .markdown-preview ol {
+    list-style: decimal;
+  }
+
+  .markdown-preview li {
+    margin: 0.25rem 0;
+  }
+
+  .markdown-preview blockquote {
+    margin: 0 0 1rem;
+    border-left: 1px solid hsl(var(--border));
+    padding-left: 1rem;
+    color: hsl(var(--muted-foreground));
+  }
+
+  .markdown-preview pre {
+    margin: 0 0 1rem;
+    overflow-x: auto;
+    border: 1px solid hsl(var(--border));
+    border-radius: 0.75rem;
+    background: hsl(var(--muted) / 0.55);
+    padding: 1rem;
+  }
+
+  .markdown-preview code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-size: 0.925em;
+  }
+
+  .markdown-preview :not(pre) > code {
+    border: 1px solid hsl(var(--border));
+    border-radius: 0.375rem;
+    background: hsl(var(--muted) / 0.55);
+    padding: 0.1rem 0.35rem;
+  }
+
+  .markdown-preview a {
+    color: hsl(var(--primary));
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  .markdown-preview strong {
+    font-weight: 700;
+  }
+
+  .markdown-preview em {
+    font-style: italic;
+  }
+
+  .markdown-preview u {
+    text-decoration: underline;
+  }
+}

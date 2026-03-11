@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -54,6 +55,18 @@ class ContextBuilder:
                 LLMMessage(
                     role="user",
                     content=f"Knowledge context:\n\n{knowledge_text}",
+                )
+            )
+
+        if step.input_data:
+            try:
+                execution_context = json.dumps(step.input_data, ensure_ascii=False, indent=2)
+            except Exception:
+                execution_context = str(step.input_data)
+            messages.append(
+                LLMMessage(
+                    role="user",
+                    content=f"Execution context:\n\n{execution_context}",
                 )
             )
 

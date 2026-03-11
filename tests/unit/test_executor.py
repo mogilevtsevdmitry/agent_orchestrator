@@ -38,6 +38,7 @@ def _make_step(
     step.status = status
     step.order = order
     step.output_data = None
+    step.input_data = {}
     step.error = None
     step.step_type = "agent_step"
     step.started_at = None
@@ -624,6 +625,19 @@ def test_render_step_output_for_context_falls_back_to_content() -> None:
     )
 
     assert rendered == "plain text"
+
+
+def test_get_project_base_dir_prefers_run_project_context(tmp_path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "workspace"
+    project_dir = workspace_root / "projects" / "demo"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    run = _make_run(config={"project_context": {"working_directory": "projects/demo"}})
+
+    resolved = executor._get_project_base_dir(run=run, workspace_root=workspace_root)
+
+    assert resolved == project_dir.resolve()
 
 
 def test_extract_declared_actions_from_json_payload() -> None:

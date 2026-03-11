@@ -18,6 +18,7 @@ from libs.domain.db.models import (
     LogEventModel,
     RunModel,
     StepModel,
+    WorkspaceModel,
 )
 from libs.registry.service import AgentRegistryService
 
@@ -54,6 +55,23 @@ async def _seed_pre_analysis_stack(db: AsyncSession, execution_agent: str = "Fro
     await _seed_agent(db, "Business Architect")
     await _seed_agent(db, "Tech Lead")
     await _seed_agent(db, execution_agent)
+
+
+async def _seed_workspace(db: AsyncSession, root: Path, workspace_id: str = "ws-1") -> str:
+    db.add(
+        WorkspaceModel(
+            id=workspace_id,
+            name="Workspace",
+            slug="workspace",
+            root_directory=str(root),
+            agents_directory=str(root / "agents"),
+            documents_directory=str(root / "docs"),
+            artifacts_directory=str(root / "artifacts"),
+            logs_directory=str(root / "logs"),
+        )
+    )
+    await db.commit()
+    return workspace_id
 
 
 def _override_db(db_session):
@@ -138,6 +156,52 @@ class TestCreateRunOrchestration:
             await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
         ).scalars().all()
         assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
+
+    async def test_create_run_accepts_input_files_and_local_project_source(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_pre_analysis_stack(db_session)
+        workspace_root = tmp_path / "workspace"
+        project_dir = workspace_root / "projects" / "demo"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        workspace_id = await _seed_workspace(db_session, workspace_root)
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={
+                "user_task": "",
+                "workspace_id": workspace_id,
+                "input_files": [
+                    {
+                        "name": "task.md",
+                        "content": "Сделай README для проекта",
+                        "mime_type": "text/markdown",
+                    }
+                ],
+                "project_source": {
+                    "type": "local_path",
+                    "local_path": "projects/demo",
+                },
+            },
+        )
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert run.workspace_id == workspace_id
+        assert "Сделай README" in run.user_task
+        assert run.config["project_context"]["working_directory"] == "projects/demo"
+        assert run.config["input_files"][0]["name"] == "task.md"
+
+        steps = (
+            await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert steps[0].input_data["project_context"]["working_directory"] == "projects/demo"
 
 
 # ── Tenant isolation for runs ────────────────────────

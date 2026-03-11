@@ -210,8 +210,25 @@ export interface HealthResponse {
 export interface CreateRunRequest {
   user_task: string;
   agent?: string;
+  workspace_id?: string;
   idempotency_key?: string;
+  input_files?: RunInputFileInput[];
+  project_source?: RunProjectSourceInput;
   config?: Record<string, unknown>;
+}
+
+export interface RunInputFileInput {
+  name: string;
+  content: string;
+  mime_type?: string;
+}
+
+export interface RunProjectSourceInput {
+  type: "local_path" | "github_repo";
+  local_path?: string;
+  connection_id?: string;
+  repository_full_name?: string;
+  branch_name?: string;
 }
 
 export interface PipelineNodeInput {
