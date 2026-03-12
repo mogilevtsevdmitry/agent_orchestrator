@@ -20,19 +20,26 @@ export function useCreateRun() {
   });
 }
 
-type RunAction = "pause" | "resume" | "cancel";
+type RunAction = "pause" | "resume" | "cancel" | "retry_step";
 
 export function useRunAction() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, action }: { id: string; action: RunAction }) => {
+    mutationFn: (
+      { id, action, comment, stepId }: { id: string; action: RunAction; comment?: string; stepId?: string }
+    ) => {
       switch (action) {
         case "pause":
           return api.pauseRun(id);
         case "resume":
-          return api.resumeRun(id);
+          return api.resumeRun(id, { comment });
         case "cancel":
           return api.cancelRun(id);
+        case "retry_step":
+          if (!stepId) {
+            throw new Error("stepId is required for retry_step");
+          }
+          return api.retryRunStep(id, stepId);
       }
     },
     onSuccess: (_data, variables) => {

@@ -20,7 +20,7 @@ export function StepTimeline({ steps }: StepTimelineProps) {
   const sorted = [...steps].sort((a, b) => a.order - b.order);
 
   return (
-    <div className="space-y-0 pt-2">
+    <div className="space-y-0 pt-2 scrollbar-hidden">
       {sorted.map((step, i) => (
         <StepTimelineItem
           key={step.id}

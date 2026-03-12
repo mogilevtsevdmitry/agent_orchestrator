@@ -78,16 +78,15 @@ export function NewRunPage() {
               cancelLabel={t("createRun.cancel")}
               variant="workspace"
               onCancel={() => navigate("/runs")}
-              onSubmit={(payload) =>
-                createRunMutation.mutate(payload, {
-                  onSuccess: (run) => {
-                    navigate(`/runs/${run.id}`);
-                  },
-                  onError: () => {
-                    toast.error(t("runs.failedToLoad"));
-                  },
-                })
-              }
+              onSubmit={async (payload) => {
+                try {
+                  const run = await createRunMutation.mutateAsync(payload);
+                  navigate(`/runs/${run.id}`);
+                } catch {
+                  toast.error(t("runs.failedToLoad"));
+                  throw new Error("create_run_failed");
+                }
+              }}
               t={t}
             />
           </div>

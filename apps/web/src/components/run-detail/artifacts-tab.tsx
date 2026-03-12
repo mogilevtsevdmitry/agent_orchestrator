@@ -76,6 +76,7 @@ export function ArtifactsTab({ runId }: ArtifactsTabProps) {
   return (
     <>
       <div className="rounded-xl border border-border bg-card overflow-hidden">
+        <div className="overflow-x-auto scrollbar-hidden">
         <table className="w-full">
           <thead>
             <tr className="border-b border-border bg-muted/50">
@@ -126,6 +127,7 @@ export function ArtifactsTab({ runId }: ArtifactsTabProps) {
             ))}
           </tbody>
         </table>
+        </div>
       </div>
 
       <Dialog.Root
@@ -152,7 +154,7 @@ export function ArtifactsTab({ runId }: ArtifactsTabProps) {
               </Dialog.Close>
             </div>
 
-            <div className="p-4 overflow-auto flex-1">
+            <div className="p-4 overflow-auto scrollbar-hidden flex-1">
               {artifactContentQuery.isLoading && (
                 <div className="text-sm text-muted-foreground animate-pulse">{t("runDetail.previewLoading")}</div>
               )}

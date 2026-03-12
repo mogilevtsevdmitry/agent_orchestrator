@@ -27,10 +27,10 @@ export function RunDetailPage() {
   const runDetailQuery = useRunDetail(id);
   const runActionMutation = useRunAction();
 
-  function handleAction(action: string) {
+  function handleAction(action: string, comment?: string, stepId?: string) {
     if (!id) return;
     runActionMutation.mutate(
-      { id, action: action as "pause" | "resume" | "cancel" },
+      { id, action: action as "pause" | "resume" | "cancel" | "retry_step", comment, stepId },
       {
         onSuccess: () => {
           toast.success(t("runDetail.actionSuccess", { action }));
@@ -63,10 +63,13 @@ export function RunDetailPage() {
   }
 
   const { run, steps } = runDetailQuery.data;
+  const failedStepId = [...steps]
+    .sort((a, b) => b.order - a.order)
+    .find((step) => step.status === "failed")?.id ?? null;
 
   return (
     <div>
-      <RunHeader run={run} onAction={handleAction} />
+      <RunHeader run={run} failedStepId={failedStepId} onAction={handleAction} />
 
       <Tabs.Root defaultValue="steps">
         <Tabs.List className="flex border-b border-border mb-6 -mt-2">

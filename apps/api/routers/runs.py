@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from apps.api.dependencies import get_db, get_run_dispatcher, get_tenant_context
 from apps.api.schemas.requests import CreateRunRequest
@@ -46,19 +48,14 @@ from libs.registry.service import AgentRegistryService
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
 
 PRE_ANALYSIS_AGENT_SEQUENCE = ("Business Architect", "Tech Lead")
-NON_EXECUTION_AGENT_NAMES = {
-    "business architect",
-    "tech lead",
-    "sql architect",
-    "sql architector",
-    "senior backend architect",
-}
 
 
 def _run_response(r: RunModel) -> RunResponse:
+    config = r.config if isinstance(r.config, dict) else {}
     return RunResponse(
         id=r.id,
         user_task=r.user_task,
+        display_title=str(config.get("display_title", "")).strip() or None,
         idempotency_key=getattr(r, "idempotency_key", None),
         status=r.status,
         config=r.config,
@@ -116,11 +113,13 @@ async def create_run(
         )
     agents_map = {a.name: a for a in agents}
 
+    requested_agent = body.agent.strip() if body.agent else None
+
     # Pick target execution agent
-    if body.agent:
-        if body.agent not in agents_map:
-            raise HTTPException(status_code=400, detail=f"Agent '{body.agent}' not found")
-        agent_name = body.agent
+    if requested_agent:
+        if requested_agent not in agents_map:
+            raise HTTPException(status_code=400, detail=f"Agent '{requested_agent}' not found")
+        agent_name = requested_agent
     elif agents:
         agent_name = _select_default_execution_agent(agents)
     else:
@@ -155,6 +154,7 @@ async def create_run(
         first_step_id=step_id,
         workspace_id=effective_workspace_id,
     )
+    execution_context.update(_build_available_agents_context(agents))
 
     run = RunModel(
         id=run_id,
@@ -163,10 +163,12 @@ async def create_run(
         status=RunStatus.CREATED,
         config={
             **(body.config or {}),
+            "display_title": _derive_run_display_title(body.user_task, body.input_files),
             "pre_analysis": {
                 "enabled": True,
                 "required_agents": list(required_pre_analysis),
                 "selected_execution_agent": agent_name,
+                "requested_agent": requested_agent,
             },
             **execution_context,
         },
@@ -223,11 +225,31 @@ def _normalize_agent_name(value: str) -> str:
     return " ".join(value.strip().lower().split())
 
 
+PRE_ANALYSIS_AGENT_NAMES = {_normalize_agent_name(name) for name in PRE_ANALYSIS_AGENT_SEQUENCE}
+
+
 def _is_non_execution_agent(name: str) -> bool:
-    return _normalize_agent_name(name) in NON_EXECUTION_AGENT_NAMES
+    return _normalize_agent_name(name) in PRE_ANALYSIS_AGENT_NAMES
 
 
 def _select_default_execution_agent(agents: list) -> str:
+    preferred_markers = ("developer", "engineer", "implement", "frontend", "backend", "fullstack")
+    fallback_penalties = ("review", "qa", "test")
+
+    for agent in agents:
+        normalized = _normalize_agent_name(agent.name)
+        if _is_non_execution_agent(agent.name):
+            continue
+        if any(marker in normalized for marker in preferred_markers):
+            return agent.name
+
+    for agent in agents:
+        if not _is_non_execution_agent(agent.name):
+            normalized = _normalize_agent_name(agent.name)
+            if any(marker in normalized for marker in fallback_penalties):
+                continue
+            return agent.name
+
     for agent in agents:
         if not _is_non_execution_agent(agent.name):
             return agent.name
@@ -277,23 +299,6 @@ def _build_run_steps(
             }
         )
 
-    if _normalize_agent_name(target_agent) not in {
-        _normalize_agent_name(name) for name in required_pre_analysis
-    }:
-        steps.append(
-            {
-                "agent_name": target_agent,
-                "title": "Execution",
-                "instruction": user_task,
-                "input_data": {
-                    "phase": "execution",
-                    "source_task": user_task,
-                    "pre_analysis_required": True,
-                    **base_context,
-                },
-            }
-        )
-
     return steps
 
 
@@ -311,18 +316,75 @@ def _pre_analysis_instruction(agent_name: str, user_task: str) -> str:
         prefix = (
             "Проведи обязательный предварительный бизнес-анализ задачи. "
             "Сформируй структурированный intake, границы задачи, риски, критерии готовности "
-            "и передай результат техническому директору строго в JSON-контракте agent_result_v1."
+            "и передай результат техническому директору строго в JSON-контракте agent_result_v1. "
+            "Не переписывай исходную задачу целиком в summary."  # noqa: RUF001
         )
     elif normalized == "tech lead":
         prefix = (
             "На основе исходной задачи и результата Business Architect выполни обязательный "  # noqa: RUF001
             "технический анализ. Определи минимально необходимую стратегию исполнения, "
             "нужен ли один исполнитель или pipeline, и подготовь handoff исполнителю "
-            "строго в JSON-контракте agent_result_v1."
+            "строго в JSON-контракте agent_result_v1. "
+            "Если данных недостаточно, верни blocked/needs_retry и чётко сформулируй, что нужно уточнить."
         )
     else:
         prefix = "Проведи предварительный анализ задачи строго в JSON-контракте agent_result_v1."
-    return f"{prefix}\n\nИсходная задача:\n{user_task}"  # noqa: RUF001
+    return prefix
+
+
+def _derive_run_display_title(task_text: str, input_files: list | None = None) -> str:
+    candidates: list[str] = []
+    if task_text.strip():
+        candidates.append(task_text)
+    if input_files:
+        for item in input_files:
+            content = getattr(item, "content", "")
+            if isinstance(content, str) and content.strip():
+                candidates.append(content)
+                break
+
+    for candidate in candidates:
+        normalized = re.sub(r"```[\s\S]*?```", " ", candidate)
+        normalized = re.sub(r"<[^>]+>", " ", normalized)
+        normalized = re.sub(r"`([^`]+)`", r"\1", normalized)
+        normalized = re.sub(r"[*_>#-]+", " ", normalized)
+        normalized = re.sub(r"\s+", " ", normalized).strip(" .:-")
+        if normalized:
+            return (normalized[:96].rstrip() + "…") if len(normalized) > 96 else normalized
+    return "Новый запуск"
+
+
+def _build_available_agents_context(agents: list) -> dict[str, object]:
+    available_agents: list[dict[str, object]] = []
+    available_execution_agents: list[dict[str, object]] = []
+
+    for agent in agents:
+        entry = {
+            "key": _agent_context_key(agent),
+            "id": getattr(agent, "id", "") or "",
+            "name": agent.name,
+            "slug": getattr(agent, "slug", None),
+            "role": getattr(agent, "role", "") or "",
+            "capabilities": list(getattr(agent, "capabilities", []) or []),
+            "tags": list(getattr(agent, "tags_json", []) or []),
+        }
+        available_agents.append(entry)
+        if not _is_non_execution_agent(agent.name):
+            available_execution_agents.append(entry)
+
+    return {
+        "available_agents": available_agents,
+        "available_execution_agents": available_execution_agents,
+    }
+
+
+def _agent_context_key(agent: object) -> str:
+    slug = str(getattr(agent, "slug", "") or "").strip()
+    if slug:
+        return slug
+    name = str(getattr(agent, "name", "") or "").strip().lower()
+    normalized = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+    return normalized or "agent"
 
 
 async def _prepare_run_bootstrap(
@@ -625,6 +687,7 @@ async def pause_run(
 @router.post("/{run_id}/resume")
 async def resume_run(
     run_id: str,
+    comment: str = "",
     db: AsyncSession = Depends(get_db),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
     tenant_context: TenantContext | None = Depends(get_tenant_context),
@@ -632,6 +695,39 @@ async def resume_run(
     run = await _get_run_or_404(run_id, db, tenant_context)
     if run.status != RunStatus.PAUSED:
         raise HTTPException(status_code=400, detail="Run is not paused")
+
+    comment = comment.strip()
+    config = run.config if isinstance(run.config, dict) else {}
+    if comment:
+        history = config.get("clarifications")
+        clarifications = history if isinstance(history, list) else []
+        clarifications.append(
+            {
+                "comment": comment,
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        config["clarifications"] = clarifications[-20:]
+        pending_stmt = (
+            select(StepModel)
+            .where(StepModel.run_id == run_id, StepModel.status == StepStatus.PENDING)
+            .order_by(StepModel.order.asc())
+            .limit(1)
+        )
+        pending_step = (await db.execute(pending_stmt)).scalar_one_or_none()
+        if pending_step:
+            input_data = pending_step.input_data if isinstance(pending_step.input_data, dict) else {}
+            step_clarifications = input_data.get("user_clarifications")
+            comments = step_clarifications if isinstance(step_clarifications, list) else []
+            comments.append(comment)
+            input_data["user_clarifications"] = comments[-10:]
+            pending_step.input_data = {**input_data}
+            flag_modified(pending_step, "input_data")
+        run.config = {**config}
+        flag_modified(run, "config")
+
+    run.blocked_reason = None
+    await db.commit()
 
     await _queue_run_execution(
         run_id=run_id,
@@ -681,6 +777,66 @@ async def retry_run(
         step.retry_count = (step.retry_count or 0) + 1
     run.status = RunStatus.CREATED
     run.error = None
+    run.retry_count = (run.retry_count or 0) + 1
+    await db.commit()
+
+    await _queue_run_execution(
+        run_id=run_id,
+        db=db,
+        dispatcher=dispatcher,
+        allowed_from={RunStatus.CREATED},
+        rollback_to=RunStatus.FAILED,
+    )
+
+    await db.refresh(run)
+    return _run_response(run)
+
+
+@router.post("/{run_id}/steps/{step_id}/retry", response_model=RunResponse)
+async def retry_run_step(
+    run_id: str,
+    step_id: str,
+    db: AsyncSession = Depends(get_db),
+    dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> RunResponse:
+    """Retry a failed step and continue the run from that point."""
+    run = await _get_run_or_404(run_id, db, tenant_context)
+    if run.status != RunStatus.FAILED:
+        raise HTTPException(status_code=400, detail="Only failed runs can retry a step")
+
+    step = await db.get(StepModel, step_id)
+    if not step or step.run_id != run_id:
+        raise HTTPException(status_code=404, detail="Step not found")
+    if step.status != StepStatus.FAILED:
+        raise HTTPException(status_code=400, detail="Only failed steps can be retried")
+
+    result = await db.execute(
+        select(StepModel)
+        .where(StepModel.run_id == run_id, StepModel.order >= step.order)
+        .order_by(StepModel.order.asc())
+    )
+    for current_step in result.scalars().all():
+        if current_step.status == StepStatus.COMPLETED:
+            continue
+        if current_step.id == step.id:
+            current_step.retry_count = (current_step.retry_count or 0) + 1
+        current_step.status = StepStatus.PENDING
+        current_step.error = None
+        current_step.failure_reason = None
+        current_step.output_summary = ""
+        current_step.output_data = {}
+        current_step.validation_status = ""
+        current_step.duration_ms = 0
+        current_step.started_at = None
+        current_step.completed_at = None
+        flag_modified(current_step, "output_data")
+
+    run.status = RunStatus.CREATED
+    run.error = None
+    run.blocked_reason = None
+    run.finished_at = None
+    run.current_step_order = step.order
     run.retry_count = (run.retry_count or 0) + 1
     await db.commit()
 

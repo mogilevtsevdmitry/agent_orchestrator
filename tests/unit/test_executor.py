@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,12 +11,16 @@ from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus
 from libs.engine.executor import ExecutionError, SequentialExecutor
 from libs.runtime.llm_models import LLMError, LLMResponse, LLMUsage
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 def _make_run(run_id: str = "run-1", status: str = "created", config: dict | None = None) -> MagicMock:
     run = MagicMock()
     run.id = run_id
     run.status = status
     run.config = config or {}
+    run.user_task = ""
     run.started_at = None
     run.finished_at = None
     run.updated_at = None
@@ -27,6 +32,7 @@ def _make_step(
     run_id: str = "run-1",
     agent_name: str = "developer",
     instruction: str = "Write hello world",
+    title: str = "",
     status: str = "pending",
     order: int = 0,
 ) -> MagicMock:
@@ -35,6 +41,7 @@ def _make_step(
     step.run_id = run_id
     step.agent_name = agent_name
     step.instruction = instruction
+    step.title = title
     step.status = status
     step.order = order
     step.output_data = None
@@ -503,6 +510,177 @@ def test_validate_governance_step_output_accepts_valid_envelope() -> None:
     )
 
 
+def test_validate_business_architect_handoff_accepts_tech_lead_agent_key() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(name="Business Architect")
+    step = _make_step(agent_name="Business Architect", instruction="Analyze task")
+    step.input_data = {
+        "available_agents": [
+            {"key": "business-architect", "name": "Business Architect"},
+            {"key": "tech-lead", "name": "Tech Lead"},
+        ]
+    }
+    payload = {
+        "content": '{"version":"agent_result_v1"}',
+        "version": "agent_result_v1",
+        "agent_role": "Business Architect",
+        "status": "handoff",
+        "summary": "Передаю на технический анализ",
+        "result": {"task_type": "implementation"},
+        "decision": {"type": "handoff", "target": {"agent_key": "tech lead", "mode": "single_agent"}},
+        "actions": [],
+    }
+
+    executor._validate_governance_step_output(
+        agent=agent,
+        step_model=step,
+        step_output=payload,
+        llm_content=payload["content"],
+    )
+
+
+def test_extract_execution_step_definitions_prefers_pipeline_plan() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+
+    step_defs = executor._extract_execution_step_definitions(
+        run=run,
+        envelope={
+            "version": "agent_result_v1",
+            "decision": {"type": "handoff", "target": {"mode": "pipeline"}},
+            "result": {
+                "execution_plan": [
+                    {"agent": "Frontend Developer", "title": "Implement", "instruction": "Сделай код"},
+                    {"agent": "QA", "title": "Verify", "instruction": "Проверь результат"},
+                ]
+            },
+        },
+        fallback_agent="Frontend Developer",
+    )
+
+    assert [item["agent_name"] for item in step_defs] == ["Frontend Developer", "QA"]
+    assert step_defs[0]["instruction"] == "Сделай код"
+
+
+def test_extract_execution_step_definitions_resolves_agent_key_from_run_config() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(
+        config={
+            "available_execution_agents": [
+                {"key": "frontend-developer", "name": "Frontend Developer"},
+                {"key": "qa", "name": "QA"},
+            ]
+        }
+    )
+
+    step_defs = executor._extract_execution_step_definitions(
+        run=run,
+        envelope={
+            "version": "agent_result_v1",
+            "decision": {"type": "handoff", "target": {"mode": "pipeline"}},
+            "result": {
+                "execution_plan": [
+                    {"agent_key": "frontend developer", "title": "Implement", "instruction": "Сделай код"},
+                    {"agent_key": "qa", "title": "Verify", "instruction": "Проверь результат"},
+                ]
+            },
+        },
+        fallback_agent="",
+    )
+
+    assert [item["agent_name"] for item in step_defs] == ["Frontend Developer", "QA"]
+    assert step_defs[1]["title"] == "Verify"
+
+
+def test_derive_invalid_execution_plan_reason_blocks_pipeline_without_implementation() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"pre_analysis": {"requested_agent": "Frontend Developer"}})
+    run.user_task = "Необходимо реализовать интеграцию SIEM в Strapi"
+
+    reason = executor._derive_invalid_execution_plan_reason(
+        run=run,
+        step_defs=[
+            {"agent_name": "SQL Architect"},
+            {"agent_name": "Code Review"},
+        ],
+        requested_agent="Frontend Developer",
+    )
+
+    assert reason is not None
+    assert "без шага реализации" in reason
+
+
+def test_derive_invalid_execution_plan_reason_treats_architecture_step_as_non_implementation() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"pre_analysis": {"requested_agent": "Senior Backend Architect"}})
+    run.user_task = "Необходимо реализовать интеграцию SIEM в Strapi"
+
+    reason = executor._derive_invalid_execution_plan_reason(
+        run=run,
+        step_defs=[
+            {
+                "agent_name": "Senior Backend Architect",
+                "title": "Архитектурное проектирование",
+                "instruction": "Спроектируй middleware и lifecycle hooks для Strapi.",
+            },
+            {
+                "agent_name": "Code Review",
+                "title": "Ревью реализации",
+                "instruction": "Проверь качество и безопасность кода.",
+            },
+        ],
+        requested_agent="Senior Backend Architect",
+    )
+
+    assert reason is not None
+    assert "без шага реализации" in reason
+
+
+def test_classify_execution_agent_kind_treats_senior_backend_architect_as_implementation() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    assert executor._classify_execution_agent_kind("Senior Backend Architect") == "implementation"
+
+
+def test_derive_governance_blocking_reason_uses_questions() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    reason = executor._derive_governance_blocking_reason(
+        {
+            "summary": "Недостаточно данных",
+            "result": {
+                "questions": [
+                    "Нужно ли логировать операции refresh token?",
+                    "Какие события считать критичными?",
+                ]
+            },
+        }
+    )
+
+    assert "Нужно уточнение" in reason
+    assert "refresh token" in reason
+
+
+def test_extract_governance_open_questions_excludes_system_diagnostics() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    questions = executor._extract_governance_open_questions(
+        {
+            "result": {
+                "open_questions": [
+                    "Какой список эндпоинтов считается критическим?",
+                ],
+                "missing_information": [
+                    "Отсутствует требуемый исполнитель 'Senior Backend Architect' в списке доступных для исполнения.",
+                    "Необходим доступ к ресурсу с компетенцией Backend Development.",  # noqa: RUF001
+                ],
+            }
+        }
+    )
+
+    assert questions == ["Какой список эндпоинтов считается критическим?"]
+
+
 @pytest.mark.asyncio
 async def test_execute_run_fails_when_governance_agent_returns_plain_text(
     session: AsyncMock,
@@ -638,6 +816,147 @@ def test_get_project_base_dir_prefers_run_project_context(tmp_path) -> None:
     resolved = executor._get_project_base_dir(run=run, workspace_root=workspace_root)
 
     assert resolved == project_dir.resolve()
+
+
+@pytest.mark.asyncio
+async def test_action_github_repo_read_falls_back_to_local_project_for_local_source(tmp_path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "workspace"
+    project_dir = workspace_root / "projects" / "demo"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "README.md").write_text("# Demo\n\nLocal project", encoding="utf-8")
+    (project_dir / "src").mkdir()
+    (project_dir / "package.json").write_text('{"name":"demo"}', encoding="utf-8")
+
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "project_context": {
+                "source_type": "local_path",
+                "working_directory": "projects/demo",
+            },
+        }
+    )
+
+    with patch.object(executor, "_get_workspace_root_for_run", AsyncMock(return_value=workspace_root)):
+        result = await executor._action_github_repo_read(
+            run=run,
+            action={"type": "github.repo.read", "repository": "current/project"},
+        )
+
+    assert result["success"] is True
+    assert result["source_type"] == "local_path"
+    assert result["working_directory"] == "projects/demo"
+    assert result["readme_exists"] is True
+    assert {entry["name"] for entry in result["root_entries"]} >= {"README.md", "package.json", "src"}
+
+
+@pytest.mark.asyncio
+async def test_action_system_file_read_returns_directory_listing(tmp_path: Path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "workspace"
+    project_dir = workspace_root / "projects" / "demo"
+    (project_dir / "src").mkdir(parents=True, exist_ok=True)
+    (project_dir / "src" / "index.js").write_text("console.log('ok')\n", encoding="utf-8")
+
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "project_context": {
+                "source_type": "local_path",
+                "working_directory": "projects/demo",
+            },
+        }
+    )
+
+    with patch.object(executor, "_get_workspace_root_for_run", AsyncMock(return_value=workspace_root)):
+        result = await executor._action_system_file_read(run=run, action={"path": "src"})
+
+    assert result["success"] is True
+    assert result["kind"] == "directory"
+    assert result["path"] == "projects/demo/src"
+    assert result["entries"] == [{"name": "index.js", "type": "file"}]
+
+
+@pytest.mark.asyncio
+async def test_action_system_file_read_returns_soft_missing_result(tmp_path: Path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "workspace"
+    project_dir = workspace_root / "projects" / "demo"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "project_context": {
+                "source_type": "local_path",
+                "working_directory": "projects/demo",
+            },
+        }
+    )
+
+    with patch.object(executor, "_get_workspace_root_for_run", AsyncMock(return_value=workspace_root)):
+        result = await executor._action_system_file_read(run=run, action={"path": "src/index.js"})
+
+    assert result["success"] is False
+    assert result["kind"] == "missing"
+    assert result["not_found"] is True
+    assert result["path"] == "projects/demo/src/index.js"
+
+
+@pytest.mark.asyncio
+async def test_resolve_workspace_path_normalizes_project_root_prefixed_relative_path(tmp_path: Path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "Work" / "domrf" / "cms"
+    project_dir = workspace_root / "strapi"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "project_context": {
+                "source_type": "local_path",
+                "working_directory": "strapi",
+            },
+        }
+    )
+
+    with patch.object(executor, "_get_workspace_root_for_run", AsyncMock(return_value=workspace_root)):
+        resolved = await executor._resolve_workspace_path(
+            run=run,
+            raw_path="Work/domrf/cms/strapi",
+            must_exist=True,
+        )
+
+    assert resolved == project_dir.resolve()
+
+
+@pytest.mark.asyncio
+async def test_resolve_workspace_path_normalizes_project_prefixed_child_path(tmp_path: Path) -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    workspace_root = tmp_path / "Work" / "domrf" / "cms"
+    project_dir = workspace_root / "strapi"
+    target_dir = project_dir / "src" / "extensions"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "project_context": {
+                "source_type": "local_path",
+                "working_directory": "strapi",
+            },
+        }
+    )
+
+    with patch.object(executor, "_get_workspace_root_for_run", AsyncMock(return_value=workspace_root)):
+        resolved = await executor._resolve_workspace_path(
+            run=run,
+            raw_path="Work/domrf/cms/strapi/src/extensions",
+            must_exist=True,
+        )
+
+    assert resolved == target_dir.resolve()
 
 
 def test_extract_declared_actions_from_json_payload() -> None:
@@ -780,6 +1099,336 @@ def test_has_substantive_step_result_is_false_for_action_only_json() -> None:
     )
 
     assert result is False
+
+
+def test_has_substantive_step_result_is_false_for_prose_with_declared_read_only_action() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    llm_content = (
+        "Для выполнения задачи мне необходимо ознакомиться со структурой проекта.\n"  # noqa: RUF001
+        '{"actions":[{"type":"github.repo.read","repository":"current/project"}]}'
+    )
+
+    result = executor._has_substantive_step_result(
+        step_output={
+            "summary": "Сначала изучу проект",
+            "action_results": [{"type": "github.repo.read", "repository": "current/project", "success": True}],
+            "content": llm_content,
+        },
+        llm_content=llm_content,
+        run_task="Необходимо реализовать интеграцию SIEM",
+    )
+
+    assert result is False
+
+
+def test_should_continue_implementation_step_after_read_only_project_inspection() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Необходимо реализовать интеграцию SIEM в Strapi"
+    step = _make_step(
+        agent_name="Senior Backend Architect",
+        instruction="Реализовать интеграцию и сначала прочитать структуру проекта",
+        order=3,
+    )
+    step.title = "Реализация"
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+
+    should_continue = executor._should_continue_agent_step_turn(
+        run=run,
+        step_model=step,
+        step_output={
+            "summary": "Подготовлен план реализации",
+            "action_results": [{"type": "github.repo.read", "source_type": "local_path"}],
+        },
+        llm_content='{"summary":"Подготовлен план реализации","actions":[{"type":"github.repo.read","repository":"current_project"}]}',
+        action_results=[{"type": "github.repo.read", "source_type": "local_path"}],
+    )
+
+    assert should_continue is True
+
+
+def test_should_not_continue_implementation_step_after_file_write() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Необходимо реализовать интеграцию SIEM в Strapi"
+    step = _make_step(
+        agent_name="Senior Backend Architect",
+        instruction="Реализовать интеграцию",
+        order=3,
+    )
+    step.title = "Реализация"
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+
+    should_continue = executor._should_continue_agent_step_turn(
+        run=run,
+        step_model=step,
+        step_output={
+            "summary": "Код записан",
+            "action_results": [{"type": "system.file.write", "path": "src/extensions/siem-logger/index.js"}],
+        },
+        llm_content='{"summary":"Код записан","actions":[{"type":"system.file.write","path":"src/extensions/siem-logger/index.js","content":"..."}]}',
+        action_results=[{"type": "system.file.write", "path": "src/extensions/siem-logger/index.js"}],
+    )
+
+    assert should_continue is False
+
+
+def test_architecture_execution_step_does_not_require_implementation_side_effect() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Интегрировать SIEM логирование в Strapi"
+    step = _make_step(
+        agent_name="Senior Backend Architect",
+        instruction="Спроектировать механизм перехвата событий и подготовить финальный архитектурный пакет",
+        order=2,
+    )
+    step.title = "Архитектурный дизайн"
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+
+    requires_side_effect = executor._step_requires_implementation_output(
+        run=run,
+        step_model=step,
+    )
+
+    assert requires_side_effect is False
+
+
+def test_diagnose_non_final_execution_step_reports_handoff_instead_of_changes() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Необходимо реализовать интеграцию SIEM в Strapi"
+    step = _make_step(
+        agent_name="Senior Backend Architect",
+        instruction="Реализовать модуль логирования",
+        order=4,
+    )
+    step.title = "Реализация логирования"
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+
+    diagnostic = executor._diagnose_non_final_execution_step(
+        run=run,
+        step_model=step,
+        last_step_output={
+            "result": {"architecture": {}, "implementation_blueprint": {}},
+            "decision": {
+                "type": "complete_step",
+                "target": {
+                    "agent": "Backend Developer",
+                    "instruction": "Начать реализацию",
+                },
+            },
+            "action_results": [{"type": "github.repo.read", "repository": "current_project"}],
+        },
+    )
+
+    assert diagnostic is not None
+    assert "read-only mode" in diagnostic or "another plan/handoff" in diagnostic
+
+
+@pytest.mark.asyncio
+async def test_apply_execution_step_outcome_appends_next_step_from_handoff() -> None:
+    session = AsyncMock()
+    executor = SequentialExecutor(session, AsyncMock())
+    run = _make_run(
+        config={
+            "available_execution_agents": [
+                {"key": "qa", "name": "QA"},
+            ]
+        }
+    )
+    step = _make_step(agent_name="Senior Backend Architect", instruction="Реализовать модуль", order=4, status=StepStatus.COMPLETED)
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    step.output_data = {
+        "version": "agent_result_v1",
+        "decision": {
+            "type": "handoff",
+            "target": {
+                "agent_key": "qa",
+                "instruction": "Проверь реализацию",
+                "title": "QA Gate",
+            },
+        },
+        "actions": [],
+    }
+    emitter = MagicMock()
+    emitter.emit = MagicMock()
+
+    with (
+        patch.object(executor, "_has_future_steps", AsyncMock(return_value=False)),
+        patch.object(executor, "_append_linear_step", AsyncMock()) as append_step,
+    ):
+        outcome = await executor._apply_execution_step_outcome(
+            run=run,
+            step_model=step,
+            agents={"QA": _make_agent(name="QA")},
+            emitter=emitter,
+        )
+
+    assert outcome is None
+    append_step.assert_awaited_once()
+    appended = append_step.await_args.kwargs["step_def"]
+    assert appended["agent_name"] == "QA"
+    assert appended["instruction"] == "Проверь реализацию"
+
+
+@pytest.mark.asyncio
+async def test_apply_execution_step_outcome_maps_generic_developer_to_current_executor() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"available_execution_agents": []})
+    step = _make_step(agent_name="Senior Backend Architect", instruction="Реализовать модуль", order=4, status=StepStatus.COMPLETED)
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    step.output_data = {
+        "version": "agent_result_v1",
+        "decision": {
+            "type": "complete_step",
+            "target": {
+                "agent": "developer",
+                "instruction": "Продолжай реализацию middleware",
+            },
+        },
+        "actions": [],
+    }
+
+    with (
+        patch.object(executor, "_has_future_steps", AsyncMock(return_value=False)),
+        patch.object(executor, "_append_linear_step", AsyncMock()) as append_step,
+    ):
+        await executor._apply_execution_step_outcome(
+            run=run,
+            step_model=step,
+            agents={"Senior Backend Architect": _make_agent(name="Senior Backend Architect")},
+            emitter=MagicMock(emit=MagicMock()),
+        )
+
+    appended = append_step.await_args.kwargs["step_def"]
+    assert appended["agent_name"] == "Senior Backend Architect"
+
+
+@pytest.mark.asyncio
+async def test_apply_execution_step_outcome_skips_when_future_steps_already_exist() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"available_execution_agents": [{"key": "qa", "name": "QA"}]})
+    step = _make_step(agent_name="Senior Backend Architect", instruction="Реализовать модуль", order=4, status=StepStatus.COMPLETED)
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    step.output_data = {
+        "version": "agent_result_v1",
+        "decision": {
+            "type": "handoff",
+            "target": {
+                "agent_key": "qa",
+                "instruction": "Проверь реализацию",
+            },
+        },
+        "actions": [],
+    }
+
+    with (
+        patch.object(executor, "_has_future_steps", AsyncMock(return_value=True)),
+        patch.object(executor, "_append_linear_step", AsyncMock()) as append_step,
+    ):
+        outcome = await executor._apply_execution_step_outcome(
+            run=run,
+            step_model=step,
+            agents={"QA": _make_agent(name="QA")},
+            emitter=MagicMock(emit=MagicMock()),
+        )
+
+    assert outcome is None
+    append_step.assert_not_awaited()
+
+
+def test_derive_validation_outcome_maps_qa_fail_verdict() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+
+    outcome = executor._derive_validation_outcome(
+        {
+            "status": "success",
+            "summary": "QA-проверка реализации логирования SIEM: выявлена неполная реализация.",
+            "result": {
+                "verdict": "fail",
+                "blocking_issues": ["Реализация не завершена"],
+            },
+        }
+    )
+
+    assert outcome == "fail"
+
+
+@pytest.mark.asyncio
+async def test_apply_validation_step_outcome_requeues_previous_implementation_agent_on_fail() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"available_execution_agents": [{"key": "senior-backend-developer", "name": "Senior Backend Developer"}]})
+    step = _make_step(agent_name="QA", instruction="Проверь реализацию", order=4, status=StepStatus.COMPLETED, title="Верификация")
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    step.output_data = {
+        "version": "agent_result_v1",
+        "status": "success",
+        "summary": "QA-проверка реализации логирования SIEM: выявлена неполная реализация.",
+        "result": {
+            "verdict": "fail",
+            "required_fixes": ["Доработать middleware и hooks"],
+            "blocking_issues": ["Реализация неполная"],
+        },
+        "decision": {
+            "type": "handoff",
+            "target": {
+                "agent_key": "senior-backend-developer",
+                "agent": "Senior Backend Developer",
+                "instruction": "Исправь неполную реализацию middleware и hooks.",
+            },
+        },
+    }
+
+    with patch.object(executor, "_replace_future_linear_steps", AsyncMock()) as replace_steps:
+        outcome = await executor._apply_validation_step_outcome(
+            run=run,
+            step_model=step,
+            agents={"Senior Backend Developer": _make_agent(name="Senior Backend Developer"), "QA": _make_agent(name="QA")},
+            emitter=MagicMock(emit=MagicMock()),
+        )
+
+    assert outcome is None
+    replace_steps.assert_awaited_once()
+    step_defs = replace_steps.await_args.kwargs["step_defs"]
+    assert step_defs[0]["agent_name"] == "Senior Backend Developer"
+    assert "Исправь" in step_defs[0]["instruction"]
+    assert step_defs[1]["agent_name"] == "QA"
+
+
+@pytest.mark.asyncio
+async def test_apply_validation_step_outcome_pauses_on_blocked() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(status=RunStatus.RUNNING)
+    step = _make_step(agent_name="QA", instruction="Проверь реализацию", order=4, status=StepStatus.COMPLETED, title="Верификация")
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    step.output_data = {
+        "version": "agent_result_v1",
+        "status": "blocked",
+        "summary": "Недостаточно данных для QA-решения.",
+        "result": {
+            "verdict": "blocked",
+            "open_questions": ["Нужны изменённые файлы реализации"],
+        },
+        "decision": {
+            "type": "blocked",
+            "target": {
+                "reason": "Нужны изменённые файлы реализации",
+            },
+        },
+    }
+    emitter = MagicMock()
+    emitter.emit = MagicMock()
+
+    outcome = await executor._apply_validation_step_outcome(
+        run=run,
+        step_model=step,
+        agents={"QA": _make_agent(name="QA")},
+        emitter=emitter,
+    )
+
+    assert outcome == "paused"
+    assert run.status == RunStatus.PAUSED
+    assert "Нужны изменённые файлы" in run.blocked_reason
 
 
 def test_ensure_action_permission_supports_alias_grants() -> None:

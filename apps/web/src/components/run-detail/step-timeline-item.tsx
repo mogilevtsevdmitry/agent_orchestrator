@@ -44,6 +44,7 @@ function lineColor(status: string): string {
 export function StepTimelineItem({ step, isLast }: StepTimelineItemProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const collapsedSummary = step.output_summary || step.title || "";
 
   return (
     <div className="flex gap-4">
@@ -81,11 +82,9 @@ export function StepTimelineItem({ step, isLast }: StepTimelineItemProps) {
           )}
         </button>
 
-        <p className="text-sm text-foreground mb-2 leading-relaxed">{step.instruction}</p>
-
-        {step.output_summary && !expanded && (
-          <p className="text-xs text-muted-foreground bg-muted rounded-md px-3 py-1.5 mb-2 line-clamp-2">
-            {step.output_summary}
+        {!expanded && collapsedSummary && (
+          <p className="text-sm text-muted-foreground mb-2 leading-relaxed line-clamp-2">
+            {collapsedSummary}
           </p>
         )}
 

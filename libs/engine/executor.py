@@ -50,9 +50,6 @@ class SequentialExecutor:
     GOVERNANCE_AGENT_NAMES: ClassVar[set[str]] = {
         "business architect",
         "tech lead",
-        "sql architect",
-        "sql architector",
-        "senior backend architect",
     }
 
     def __init__(
@@ -189,13 +186,10 @@ class SequentialExecutor:
         budget_guard: BudgetGuard | None,
         prior_outputs: list[str],
     ) -> None:
-        for step_model in steps:
-            await self._sync_external_run_state(run)
-            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
-                break
+        processed_step_ids: set[str] = set()
 
-            step_status = StepStatus(step_model.status)
-            if step_status == StepStatus.COMPLETED:
+        for step_model in steps:
+            if StepStatus(step_model.status) == StepStatus.COMPLETED:
                 output_data = step_model.output_data if isinstance(step_model.output_data, dict) else {}
                 content = output_data.get("content")
                 fallback = content if isinstance(content, str) else ""
@@ -205,7 +199,35 @@ class SequentialExecutor:
                 )
                 if rendered:
                     prior_outputs.append(rendered)
-                continue
+                processed_step_ids.add(step_model.id)
+
+        while True:
+            await self._sync_external_run_state(run)
+            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
+                break
+
+            current_steps = await self._get_steps(run.id)
+            step_model: StepModel | None = None
+            for candidate in current_steps:
+                if candidate.id in processed_step_ids:
+                    continue
+                if StepStatus(candidate.status) == StepStatus.COMPLETED:
+                    output_data = candidate.output_data if isinstance(candidate.output_data, dict) else {}
+                    content = output_data.get("content")
+                    fallback = content if isinstance(content, str) else ""
+                    rendered = self._render_step_output_for_context(
+                        output_data=output_data,
+                        fallback_content=fallback,
+                    )
+                    if rendered:
+                        prior_outputs.append(rendered)
+                    processed_step_ids.add(candidate.id)
+                    continue
+                step_model = candidate
+                break
+
+            if step_model is None:
+                break
 
             if step_model.step_type == StepType.APPROVAL_GATE:
                 gate_state = await self._handle_approval_gate(
@@ -219,6 +241,7 @@ class SequentialExecutor:
                 if gate_state == "failed":
                     raise ExecutionError(step_model.error or "Approval gate failed")
                 prior_outputs.append("Approval gate passed")
+                processed_step_ids.add(step_model.id)
                 continue
 
             content = await self._execute_agent_step(
@@ -235,6 +258,34 @@ class SequentialExecutor:
                     fallback_content=content,
                 )
             )
+            processed_step_ids.add(step_model.id)
+
+            governance_outcome = await self._apply_governance_step_outcome(
+                run=run,
+                step_model=step_model,
+                agents=agents,
+                emitter=emitter,
+            )
+            if governance_outcome == "paused":
+                break
+
+            execution_outcome = await self._apply_execution_step_outcome(
+                run=run,
+                step_model=step_model,
+                agents=agents,
+                emitter=emitter,
+            )
+            if execution_outcome == "paused":
+                break
+
+            validation_outcome = await self._apply_validation_step_outcome(
+                run=run,
+                step_model=step_model,
+                agents=agents,
+                emitter=emitter,
+            )
+            if validation_outcome == "paused":
+                break
 
     async def _execute_graph_pipeline(
         self,
@@ -773,8 +824,14 @@ class SequentialExecutor:
                     )
                 )
             else:
+                diagnostic_error = self._diagnose_non_final_execution_step(
+                    run=run,
+                    step_model=step_model,
+                    last_step_output=last_step_output,
+                )
                 raise ExecutionError(
-                    f"Agent step exceeded {max_turns} internal turns without producing final output"
+                    diagnostic_error
+                    or f"Agent step exceeded {max_turns} internal turns without producing final output"
                 )
         except ExecutionError as exc:
             if final_step_output:
@@ -924,6 +981,12 @@ class SequentialExecutor:
 
         fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text or "", flags=re.IGNORECASE)
         candidates.extend(block.strip() for block in fenced_blocks if block.strip())
+        embedded_objects = re.findall(
+            r"(\{[\s\S]*?\"actions\"\s*:\s*\[[\s\S]*?\][\s\S]*?\})",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+        candidates.extend(block.strip() for block in embedded_objects if block.strip())
 
         for candidate in candidates:
             try:
@@ -1236,11 +1299,20 @@ class SequentialExecutor:
         run: RunModel,
         action: dict[str, Any],
     ) -> dict[str, Any]:
+        if self._run_uses_local_project(run) and self._action_references_current_project(action):
+            return await self._action_local_project_read(run=run)
+
+        try:
+            owner, repo = self._resolve_github_target(
+                run=run,
+                action=action,
+            )
+        except ExecutionError:
+            if self._run_uses_local_project(run):
+                return await self._action_local_project_read(run=run)
+            raise
+
         connection = await self._get_github_connection_or_raise()
-        owner, repo = self._resolve_github_target(
-            run=run,
-            action=action,
-        )
         headers = self._github_headers(connection)
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.get(
@@ -1301,6 +1373,43 @@ class SequentialExecutor:
             "default_branch": default_branch,
             "private": bool(payload.get("private", False)),
             "html_url": payload.get("html_url", ""),
+            "root_entries": root_entries,
+            "readme_exists": readme_exists,
+            "readme_path": readme_path,
+            "readme_preview": readme_preview,
+        }
+
+    async def _action_local_project_read(self, *, run: RunModel) -> dict[str, Any]:
+        workspace_root = await self._get_workspace_root_for_run(run)
+        project_root = self._get_project_base_dir(run=run, workspace_root=workspace_root)
+        working_directory = str(project_root.relative_to(workspace_root))
+        root_entries = [
+            {
+                "name": entry.name,
+                "type": "dir" if entry.is_dir() else "file",
+            }
+            for entry in sorted(project_root.iterdir(), key=lambda item: (item.is_file(), item.name.lower()))[:200]
+        ]
+
+        readme_path = ""
+        readme_preview = ""
+        readme_exists = False
+        for candidate_name in ("README.md", "README.MD", "Readme.md", "readme.md"):
+            candidate = project_root / candidate_name
+            if not candidate.exists() or not candidate.is_file():
+                continue
+            readme_exists = True
+            readme_path = str(candidate.relative_to(workspace_root))
+            try:
+                readme_preview = candidate.read_text(encoding="utf-8")[:4000]
+            except Exception:
+                readme_preview = ""
+            break
+
+        return {
+            "success": True,
+            "source_type": "local_path",
+            "working_directory": working_directory,
             "root_entries": root_entries,
             "readme_exists": readme_exists,
             "readme_path": readme_path,
@@ -1558,10 +1667,33 @@ class SequentialExecutor:
         if not raw_path:
             raise ExecutionError("Action 'system.file.read' requires field 'path'")
         resolved = await self._resolve_workspace_path(run=run, raw_path=raw_path)
+        workspace_root = await self._get_workspace_root_for_run(run)
+        relative_path = str(resolved.relative_to(workspace_root))
         if not resolved.exists():
-            raise ExecutionError(f"File not found: {resolved}")
-        if not resolved.is_file():
-            raise ExecutionError(f"Path is not a file: {resolved}")
+            return {
+                "success": False,
+                "path": relative_path,
+                "kind": "missing",
+                "error": f"File not found: {resolved}",
+                "not_found": True,
+            }
+        if resolved.is_dir():
+            max_entries = int(action.get("max_entries", 200) or 200)
+            entries: list[dict[str, str]] = []
+            for child in sorted(resolved.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))[:max_entries]:
+                entries.append(
+                    {
+                        "name": child.name,
+                        "type": "directory" if child.is_dir() else "file",
+                    }
+                )
+            return {
+                "success": True,
+                "path": relative_path,
+                "kind": "directory",
+                "entries": entries,
+                "truncated": len(entries) >= max_entries,
+            }
 
         encoding = str(action.get("encoding", "utf-8") or "utf-8")
         content = resolved.read_text(encoding=encoding)
@@ -1571,10 +1703,10 @@ class SequentialExecutor:
             content = content[:max_chars]
             truncated = True
 
-        workspace_root = await self._get_workspace_root_for_run(run)
         return {
             "success": True,
-            "path": str(resolved.relative_to(workspace_root)),
+            "path": relative_path,
+            "kind": "file",
             "content": content,
             "truncated": truncated,
         }
@@ -1612,7 +1744,7 @@ class SequentialExecutor:
             if not cwd.is_dir():
                 raise ExecutionError(f"Shell cwd is not a directory: {cwd}")
 
-        timeout_seconds = int(action.get("timeout_seconds", 30) or 30)
+        timeout_seconds = int(action.get("timeout_seconds", 60) or 60)
         process = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd),
@@ -1783,12 +1915,65 @@ class SequentialExecutor:
         workspace_root = await self._get_workspace_root_for_run(run)
         candidate = Path(raw_path)
         base_dir = self._get_project_base_dir(run=run, workspace_root=workspace_root)
-        resolved = (base_dir / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
-        if resolved != workspace_root and workspace_root not in resolved.parents:
+        resolved_candidates = self._resolve_workspace_path_candidates(
+            candidate=candidate,
+            workspace_root=workspace_root,
+            base_dir=base_dir,
+        )
+        if not resolved_candidates:
             raise ExecutionError(f"Path '{raw_path}' is outside workspace root")
-        if must_exist and not resolved.exists():
-            raise ExecutionError(f"Path does not exist: {resolved}")
-        return resolved
+
+        if must_exist:
+            for resolved in resolved_candidates:
+                if resolved.exists():
+                    return resolved
+            raise ExecutionError(f"Path does not exist: {resolved_candidates[0]}")
+
+        return resolved_candidates[0]
+
+    def _resolve_workspace_path_candidates(
+        self,
+        *,
+        candidate: Path,
+        workspace_root: Path,
+        base_dir: Path,
+    ) -> list[Path]:
+        candidates: list[Path] = []
+        if candidate.is_absolute():
+            candidates.append(candidate.resolve())
+        else:
+            for root in (base_dir, workspace_root):
+                normalized = self._normalize_root_prefixed_relative_path(candidate=candidate, root=root)
+                if normalized is not None:
+                    candidates.append(normalized)
+            candidates.append((base_dir / candidate).resolve())
+            if base_dir != workspace_root:
+                candidates.append((workspace_root / candidate).resolve())
+
+        unique: list[Path] = []
+        for resolved in candidates:
+            if resolved != workspace_root and workspace_root not in resolved.parents:
+                continue
+            if resolved not in unique:
+                unique.append(resolved)
+        return unique
+
+    def _normalize_root_prefixed_relative_path(self, *, candidate: Path, root: Path) -> Path | None:
+        raw_parts = tuple(part for part in candidate.parts if part not in {"", "."})
+        if not raw_parts:
+            return None
+
+        root_parts = tuple(part for part in root.parts if part not in {"", root.anchor})
+        for start_index in range(len(root_parts)):
+            suffix = root_parts[start_index:]
+            if len(suffix) > len(raw_parts):
+                continue
+            if tuple(raw_parts[: len(suffix)]) != suffix:
+                continue
+            remainder = raw_parts[len(suffix) :]
+            normalized = root.joinpath(*remainder) if remainder else root
+            return normalized.resolve()
+        return None
 
     def _get_project_base_dir(self, *, run: RunModel, workspace_root: Path) -> Path:
         config = run.config if isinstance(run.config, dict) else {}
@@ -1802,6 +1987,33 @@ class SequentialExecutor:
         if candidate == workspace_root or workspace_root in candidate.parents:
             return candidate
         return workspace_root
+
+    def _run_uses_local_project(self, run: RunModel) -> bool:
+        config = run.config if isinstance(run.config, dict) else {}
+        project_context = config.get("project_context")
+        if not isinstance(project_context, dict):
+            return False
+        return str(project_context.get("source_type", "")).strip() == "local_path"
+
+    def _action_references_current_project(self, action: dict[str, Any]) -> bool:
+        placeholders = {
+            "current/project",
+            "current/repo",
+            "current_repository",
+            "current-repository",
+            "current project",
+            "repo",
+            "repository",
+            "project",
+        }
+        for key in ("repository", "path", "owner", "repo"):
+            value = action.get(key)
+            if not isinstance(value, str):
+                continue
+            normalized = value.strip().lower()
+            if normalized in placeholders:
+                return True
+        return False
 
     async def _get_github_connection_or_raise(self) -> GitHubConnectionModel:
         connection = await self._get_latest_github_connection()
@@ -2157,6 +2369,16 @@ class SequentialExecutor:
         llm_content: str,
         action_results: list[dict[str, Any]],
     ) -> bool:
+        requires_implementation_output = self._step_requires_implementation_output(
+            run=run,
+            step_model=step_model,
+        )
+        if requires_implementation_output and not self._has_execution_side_effect_signal(
+            step_output=step_output,
+            action_results=action_results,
+        ):
+            return True
+
         if not action_results:
             return False
 
@@ -2194,6 +2416,134 @@ class SequentialExecutor:
             run_task=run.user_task,
         )
 
+    def _step_requires_implementation_output(self, *, run: RunModel, step_model: StepModel) -> bool:
+        input_data = step_model.input_data if isinstance(step_model.input_data, dict) else {}
+        if str(input_data.get("phase", "")).strip() != "execution":
+            return False
+        if self._classify_execution_agent_kind(step_model.agent_name) in {"qa", "review"}:
+            return False
+
+        step_scope = " ".join(
+            filter(
+                None,
+                [
+                    step_model.title or "",
+                    step_model.instruction or "",
+                ],
+            )
+        ).lower()
+        run_scope = " ".join(
+            filter(
+                None,
+                [
+                    getattr(run, "user_task", "") or "",
+                    step_model.agent_name or "",
+                ],
+            )
+        ).lower()
+
+        implementation_markers = ("реализ", "implement", "внедр", "build", "созд", "доработ", "исправ")
+        architecture_markers = ("архитект", "design", "blueprint", "проектирован")
+        review_markers = ("code review", "review", "qa", "тест", "провер")
+
+        if any(marker in step_scope for marker in review_markers) and not any(
+            marker in step_scope for marker in implementation_markers
+        ):
+            return False
+        if any(marker in step_scope for marker in architecture_markers) and not any(
+            marker in step_scope for marker in implementation_markers
+        ):
+            return False
+
+        if any(marker in step_scope for marker in implementation_markers):
+            return True
+
+        if any(marker in run_scope for marker in architecture_markers) and not any(
+            marker in run_scope for marker in implementation_markers
+        ):
+            return False
+
+        if any(marker in run_scope for marker in implementation_markers):
+            return True
+
+        return self._classify_execution_agent_kind(step_model.agent_name) == "implementation"
+
+    def _has_execution_side_effect_signal(
+        self,
+        *,
+        step_output: dict[str, Any],
+        action_results: list[dict[str, Any]],
+    ) -> bool:
+        action_types = {
+            str(item.get("type", "")).strip()
+            for item in action_results
+            if isinstance(item, dict)
+        }
+        if action_types & {
+            "system.file.write",
+            "system.shell.run",
+            "github.pr.create",
+            "github.workflow.run",
+        }:
+            return True
+
+        meaningful_execution_keys = {
+            "written_files",
+            "changed_files",
+            "files_created",
+            "files_updated",
+            "implementation_completed",
+            "tests_passed",
+        }
+        return any(step_output.get(key) not in (None, "", [], {}) for key in meaningful_execution_keys)
+
+    def _diagnose_non_final_execution_step(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        last_step_output: dict[str, Any],
+    ) -> str | None:
+        if not self._step_requires_implementation_output(run=run, step_model=step_model):
+            return None
+
+        action_results = last_step_output.get("action_results")
+        normalized_actions = {
+            str(item.get("type", "")).strip()
+            for item in action_results
+            if isinstance(action_results, list) and isinstance(item, dict)
+        }
+        if normalized_actions and normalized_actions <= {
+            "github.repo.read",
+            "github.pr.read",
+            "system.file.read",
+            "system.network.fetch",
+            "platform.runs.view",
+            "platform.logs.view",
+            "platform.artifacts.view",
+        }:
+            return (
+                "Implementation step stayed in read-only mode without changing project files. "
+                "The assigned executor must continue after inspection and perform real implementation actions "
+                "(for example `system.file.write` or `system.shell.run`)."
+            )
+
+        result = last_step_output.get("result")
+        decision = last_step_output.get("decision")
+        if (
+            isinstance(result, dict)
+            and any(key in result for key in ("architecture", "implementation_blueprint"))
+            and isinstance(decision, dict)
+        ):
+            target = decision.get("target")
+            if isinstance(target, dict) and any(target.get(key) for key in ("agent", "agent_key", "instruction")):
+                return (
+                    "Implementation step returned another plan/handoff instead of code changes. "
+                    "The executor must not delegate further work from an implementation step; it must modify the project."
+                )
+
+        return None
+
     def _has_substantive_step_result(
         self,
         *,
@@ -2227,6 +2577,16 @@ class SequentialExecutor:
                     if isinstance(parsed, dict):
                         parsed_keys = set(parsed.keys())
                         if parsed_keys <= {"summary", "actions", "content"}:
+                            return False
+                    declared_actions = self._extract_declared_actions(step_output, llm_content)
+                    declared_action_types = {
+                        str(item.get("type", "")).strip()
+                        for item in declared_actions
+                        if isinstance(item, dict)
+                    }
+                    if declared_action_types and declared_action_types <= action_types:
+                        extracted_markdown = self._extract_markdown_from_text((llm_content or "").strip())
+                        if not extracted_markdown:
                             return False
 
         meaningful_keys = {
@@ -2601,12 +2961,1030 @@ class SequentialExecutor:
         if self._normalize_governance_label(step_model.agent_name) == "business architect":
             target = decision.get("target") if isinstance(decision, dict) else None
             target_agent = ""
+            target_key = ""
             if isinstance(target, dict):
                 target_agent = str(target.get("agent", "")).strip()
-            if target_agent and self._normalize_governance_label(target_agent) != "tech lead":
+                target_key = str(target.get("agent_key", "")).strip()
+            resolved_target = self._resolve_configured_agent_name(
+                run=None,
+                raw_ref=target_agent,
+                raw_key=target_key,
+                step_model=step_model,
+            )
+            if self._normalize_governance_label(resolved_target) != "tech lead":
                 raise ExecutionError(
-                    "Business Architect must hand off to Tech Lead in decision.target.agent"
+                    "Business Architect must hand off to Tech Lead in decision.target.agent_key"
                 )
+
+    async def _apply_governance_step_outcome(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+    ) -> str | None:
+        output_data = step_model.output_data if isinstance(step_model.output_data, dict) else {}
+        llm_content = str(output_data.get("content", ""))
+        envelope = self._extract_governance_envelope(output_data, llm_content)
+        if envelope is None:
+            return None
+
+        self._update_run_display_title_from_governance(run, envelope)
+
+        normalized_agent = self._normalize_governance_label(step_model.agent_name)
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        decision_type = str(decision.get("type", "")).strip().lower()
+        status = str(envelope.get("status", "")).strip().lower()
+
+        if status in {"blocked", "needs_retry"} or decision_type in {"blocked", "needs_retry"}:
+            await self._pause_run_for_governance_clarification(
+                run=run,
+                step_model=step_model,
+                envelope=envelope,
+                emitter=emitter,
+            )
+            return "paused"
+
+        if normalized_agent == "business architect":
+            await self._hydrate_next_tech_lead_step(run=run, envelope=envelope)
+            return None
+
+        if normalized_agent != "tech lead":
+            self._clear_governance_clarification_state(run)
+            return None
+
+        await self._apply_tech_lead_handoff(
+            run=run,
+            step_model=step_model,
+            envelope=envelope,
+            agents=agents,
+            emitter=emitter,
+        )
+        return "paused" if run.status == RunStatus.PAUSED else None
+
+    async def _apply_execution_step_outcome(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+    ) -> str | None:
+        if self._normalize_governance_label(step_model.agent_name) in self.GOVERNANCE_AGENT_NAMES:
+            return None
+        if not self._step_requires_implementation_output(run=run, step_model=step_model):
+            return None
+
+        output_data = step_model.output_data if isinstance(step_model.output_data, dict) else {}
+        llm_content = str(output_data.get("content", ""))
+        envelope = self._extract_governance_envelope(output_data, llm_content)
+        if envelope is None:
+            return None
+
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        decision_type = str(decision.get("type", "")).strip().lower()
+        if decision_type not in {"handoff", "complete_step"}:
+            return None
+
+        if await self._has_future_steps(run_id=run.id, current_order=step_model.order):
+            return None
+
+        target = decision.get("target") if isinstance(decision.get("target"), dict) else {}
+        handoff_instruction = str(target.get("instruction", "")).strip()
+        if not target or not handoff_instruction:
+            return None
+
+        agent_name = self._resolve_execution_handoff_agent(
+            run=run,
+            step_model=step_model,
+            target=target,
+        )
+        if not agent_name or agent_name not in agents:
+            blocking_reason = (
+                "Execution step returned unresolved handoff target. "
+                f"Requested target: {str(target.get('agent_key') or target.get('agent') or '').strip() or '<empty>'}."
+            )
+            run.status = RunStatus.PAUSED
+            run.blocked_reason = blocking_reason
+            emitter.emit(
+                EventType.RUN_STATUS_CHANGED,
+                run_id=run.id,
+                payload={"status": "paused", "blocked_reason": blocking_reason},
+            )
+            return "paused"
+
+        await self._append_linear_step(
+            run=run,
+            step_def={
+                "agent_name": agent_name,
+                "title": str(target.get("title") or "Execution").strip() or "Execution",
+                "instruction": handoff_instruction,
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": "",
+                    "execution_plan_step": True,
+                    "handoff_from_step_id": step_model.id,
+                    **self._build_run_execution_context(run),
+                },
+            },
+            order=step_model.order + 1,
+        )
+        return None
+
+    async def _apply_validation_step_outcome(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+    ) -> str | None:
+        if self._normalize_governance_label(step_model.agent_name) in self.GOVERNANCE_AGENT_NAMES:
+            return None
+        if self._step_requires_implementation_output(run=run, step_model=step_model):
+            return None
+
+        validation_kind = self._classify_execution_agent_kind(step_model.agent_name)
+        if validation_kind not in {"qa", "review"}:
+            return None
+
+        output_data = step_model.output_data if isinstance(step_model.output_data, dict) else {}
+        llm_content = str(output_data.get("content", ""))
+        envelope = self._extract_governance_envelope(output_data, llm_content) or output_data
+        outcome = self._derive_validation_outcome(envelope)
+
+        if outcome == "pass":
+            return None
+
+        if outcome == "blocked":
+            blocking_reason = self._derive_validation_blocked_reason(envelope)
+            run.status = RunStatus.PAUSED
+            run.blocked_reason = blocking_reason[:2000]
+            emitter.emit(
+                EventType.RUN_STATUS_CHANGED,
+                run_id=run.id,
+                payload={"status": "paused", "blocked_reason": run.blocked_reason},
+            )
+            return "paused"
+
+        target = {}
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        if isinstance(decision.get("target"), dict):
+            target = decision["target"]
+
+        agent_name = self._resolve_validation_handoff_agent(
+            run=run,
+            step_model=step_model,
+            target=target,
+        )
+        if not agent_name:
+            agent_name = await self._find_previous_implementation_agent_name(
+                run_id=run.id,
+                current_order=step_model.order,
+            )
+        if not agent_name or agent_name not in agents:
+            blocking_reason = (
+                "Validation step failed but did not provide a resolvable implementation agent for fixes. "
+                f"Requested target: {str(target.get('agent_key') or target.get('agent') or '').strip() or '<empty>'}."
+            )
+            run.status = RunStatus.PAUSED
+            run.blocked_reason = blocking_reason[:2000]
+            emitter.emit(
+                EventType.RUN_STATUS_CHANGED,
+                run_id=run.id,
+                payload={"status": "paused", "blocked_reason": run.blocked_reason},
+            )
+            return "paused"
+
+        await self._replace_future_linear_steps(
+            run=run,
+            current_order=step_model.order,
+            step_defs=self._build_validation_retry_step_defs(
+                run=run,
+                step_model=step_model,
+                agent_name=agent_name,
+                target=target,
+                envelope=envelope,
+            ),
+        )
+        return None
+
+    async def _hydrate_next_tech_lead_step(self, *, run: RunModel, envelope: dict[str, Any]) -> None:
+        stmt = (
+            select(StepModel)
+            .where(
+                StepModel.run_id == run.id,
+                StepModel.status == StepStatus.PENDING,
+                StepModel.agent_name == "Tech Lead",
+            )
+            .order_by(StepModel.order.asc())
+            .limit(1)
+        )
+        next_step = (await self.session.execute(stmt)).scalar_one_or_none()
+        if not next_step:
+            return
+        input_data = next_step.input_data if isinstance(next_step.input_data, dict) else {}
+        input_data["business_analysis"] = envelope
+        next_step.input_data = input_data
+
+    async def _apply_tech_lead_handoff(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        envelope: dict[str, Any],
+        agents: dict[str, AgentSchema],
+        emitter: EventEmitter,
+    ) -> None:
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        target = decision.get("target") if isinstance(decision.get("target"), dict) else {}
+        mode = str(target.get("mode", "")).strip().lower() or "single_agent"
+        requested_agent = ""
+        if isinstance(run.config, dict):
+            pre_analysis = run.config.get("pre_analysis")
+            if isinstance(pre_analysis, dict):
+                requested_agent = str(
+                    pre_analysis.get("requested_agent") or pre_analysis.get("selected_execution_agent") or ""
+                ).strip()
+
+        step_defs = self._extract_execution_step_definitions(
+            run=run,
+            envelope=envelope,
+            fallback_agent=requested_agent,
+        )
+        if mode == "pipeline" and len(step_defs) < 2:
+            await self._pause_run_for_governance_clarification(
+                run=run,
+                step_model=step_model,
+                envelope=envelope,
+                emitter=emitter,
+                blocking_reason=(
+                    "Tech Lead определил, что нужен pipeline, но не вернул валидный execution_plan. "
+                    "Нужно заново выбрать исполнителей и сформировать корректный план."
+                ),
+            )
+            return
+
+        if not step_defs:
+            await self._pause_run_for_governance_clarification(
+                run=run,
+                step_model=step_model,
+                envelope=envelope,
+                emitter=emitter,
+                blocking_reason="Tech Lead не вернул исполнителя или валидный план выполнения.",
+            )
+            return
+
+        invalid_agents = [
+            step_def["agent_name"]
+            for step_def in step_defs
+            if step_def["agent_name"] not in agents or self._normalize_governance_label(step_def["agent_name"]) in self.GOVERNANCE_AGENT_NAMES
+        ]
+        if invalid_agents:
+            available_agents = sorted(
+                agent.name
+                for agent in agents.values()
+                if self._normalize_governance_label(agent.name) not in self.GOVERNANCE_AGENT_NAMES
+            )
+            await self._pause_run_for_governance_clarification(
+                run=run,
+                step_model=step_model,
+                envelope=envelope,
+                emitter=emitter,
+                blocking_reason=(
+                    "Tech Lead выбрал недоступных исполнителей: "
+                    + ", ".join(sorted(set(invalid_agents)))
+                    + (
+                        ". Доступные исполнители: " + ", ".join(available_agents)
+                        if available_agents
+                        else ""
+                    )
+                ),
+            )
+            return
+
+        invalid_plan_reason = self._derive_invalid_execution_plan_reason(
+            run=run,
+            step_defs=step_defs,
+            requested_agent=requested_agent,
+        )
+        if invalid_plan_reason:
+            await self._pause_run_for_governance_clarification(
+                run=run,
+                step_model=step_model,
+                envelope=envelope,
+                emitter=emitter,
+                blocking_reason=invalid_plan_reason,
+            )
+            return
+
+        if isinstance(run.config, dict):
+            config = run.config
+            pre_analysis = config.get("pre_analysis")
+            if isinstance(pre_analysis, dict) and step_defs:
+                pre_analysis["selected_execution_agent"] = step_defs[0]["agent_name"]
+                config["pre_analysis"] = pre_analysis
+            run.config = {**config}
+        self._clear_governance_clarification_state(run)
+
+        await self._replace_future_linear_steps(
+            run=run,
+            current_order=step_model.order,
+            step_defs=step_defs,
+        )
+
+    async def _pause_run_for_governance_clarification(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        envelope: dict[str, Any],
+        emitter: EventEmitter,
+        blocking_reason: str | None = None,
+    ) -> None:
+        blocking_reason = blocking_reason or self._derive_governance_blocking_reason(envelope)
+        self._store_governance_clarification_state(
+            run=run,
+            step_model=step_model,
+            envelope=envelope,
+            blocking_reason=blocking_reason,
+        )
+        follow_up_steps = self._build_governance_followup_steps(run=run, step_model=step_model)
+        await self._replace_future_linear_steps(
+            run=run,
+            current_order=step_model.order,
+            step_defs=follow_up_steps,
+        )
+        run.status = RunStatus.PAUSED
+        run.blocked_reason = blocking_reason[:2000]
+        emitter.emit(
+            EventType.RUN_STATUS_CHANGED,
+            run_id=run.id,
+            payload={"status": "paused", "blocked_reason": run.blocked_reason},
+        )
+
+    def _build_governance_followup_steps(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+    ) -> list[dict[str, Any]]:
+        agent_name = step_model.agent_name
+        context = self._build_run_execution_context(run)
+        followup_instruction = (
+            "Пользователь должен дать уточнение. После комментария пересобери анализ и верни "
+            "обновлённый agent_result_v1 без prose."
+        )
+        step_defs: list[dict[str, Any]] = [
+            {
+                "agent_name": agent_name,
+                "title": f"{step_model.title or 'Analysis'} · Clarification",
+                "instruction": followup_instruction,
+                "input_data": {
+                    "phase": "pre_analysis",
+                    "source_task": run.user_task,
+                    "required_contract": "agent_result_v1",
+                    "resume_reason": "clarification_requested",
+                    **context,
+                },
+            }
+        ]
+        normalized_agent = self._normalize_governance_label(agent_name)
+        if normalized_agent == "business architect":
+            step_defs.append(
+                {
+                    "agent_name": "Tech Lead",
+                    "title": "Technical Analysis",
+                    "instruction": _compact_governance_instruction("tech_lead"),
+                    "input_data": {
+                        "phase": "pre_analysis",
+                        "source_task": run.user_task,
+                        "required_contract": "agent_result_v1",
+                        **context,
+                    },
+                }
+            )
+        return step_defs
+
+    async def _replace_future_linear_steps(
+        self,
+        *,
+        run: RunModel,
+        current_order: int,
+        step_defs: list[dict[str, Any]],
+    ) -> None:
+        stmt = (
+            select(StepModel)
+            .where(StepModel.run_id == run.id, StepModel.order > current_order)
+            .order_by(StepModel.order.asc())
+        )
+        existing = (await self.session.execute(stmt)).scalars().all()
+        for step in existing:
+            await self.session.delete(step)
+        await self.session.flush()
+
+        next_order = current_order + 1
+        for step_def in step_defs:
+            self.session.add(
+                StepModel(
+                    id=_uuid(),
+                    run_id=run.id,
+                    agent_name=str(step_def["agent_name"]),
+                    instruction=str(step_def["instruction"]),
+                    title=str(step_def.get("title", "")),
+                    order=next_order,
+                    status=StepStatus.PENDING,
+                    input_data=step_def.get("input_data") if isinstance(step_def.get("input_data"), dict) else {},
+                )
+            )
+            next_order += 1
+        await self.session.flush()
+
+    async def _append_linear_step(
+        self,
+        *,
+        run: RunModel,
+        step_def: dict[str, Any],
+        order: int,
+    ) -> None:
+        stmt = select(StepModel).where(StepModel.run_id == run.id, StepModel.order >= order).order_by(StepModel.order.desc())
+        existing = (await self.session.execute(stmt)).scalars().all()
+        for step in existing:
+            step.order = int(step.order) + 1
+
+        self.session.add(
+            StepModel(
+                id=_uuid(),
+                run_id=run.id,
+                agent_name=str(step_def["agent_name"]),
+                instruction=str(step_def["instruction"]),
+                title=str(step_def.get("title", "")),
+                order=order,
+                status=StepStatus.PENDING,
+                input_data=step_def.get("input_data") if isinstance(step_def.get("input_data"), dict) else {},
+            )
+        )
+        await self.session.flush()
+
+    async def _has_future_steps(self, *, run_id: str, current_order: int) -> bool:
+        stmt = select(StepModel).where(StepModel.run_id == run_id, StepModel.order > current_order).limit(1)
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    def _extract_execution_step_definitions(
+        self,
+        *,
+        run: RunModel,
+        envelope: dict[str, Any],
+        fallback_agent: str,
+    ) -> list[dict[str, Any]]:
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        execution_plan = None
+        for key in ("execution_plan", "plan", "pipeline", "steps"):
+            candidate = result.get(key)
+            if isinstance(candidate, list):
+                execution_plan = candidate
+                break
+
+        step_defs: list[dict[str, Any]] = []
+        if execution_plan:
+            for item in execution_plan:
+                if not isinstance(item, dict):
+                    continue
+                agent_name = self._resolve_configured_agent_name(
+                    run=run,
+                    raw_ref=str(item.get("agent") or item.get("agent_name") or "").strip(),
+                    raw_key=str(item.get("agent_key") or "").strip(),
+                )
+                instruction = str(item.get("instruction") or "").strip()
+                if not agent_name or not instruction:
+                    continue
+                step_defs.append(
+                    {
+                        "agent_name": agent_name,
+                        "title": str(item.get("title") or item.get("name") or "Execution").strip() or "Execution",
+                        "instruction": instruction,
+                        "input_data": {
+                            "phase": "execution",
+                            "source_task": "",
+                            "execution_plan_step": True,
+                        },
+                    }
+                )
+
+        if step_defs:
+            return step_defs
+
+        target = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        target_meta = target.get("target") if isinstance(target.get("target"), dict) else {}
+        agent_name = self._resolve_configured_agent_name(
+            run=run,
+            raw_ref=str(target_meta.get("agent") or fallback_agent or "").strip(),
+            raw_key=str(target_meta.get("agent_key") or "").strip(),
+        )
+        if not agent_name:
+            return []
+        return [
+            {
+                "agent_name": agent_name,
+                "title": "Execution",
+                "instruction": self._build_execution_instruction_from_governance(envelope),
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": "",
+                    "pre_analysis_required": True,
+                },
+            }
+        ]
+
+    def _build_execution_instruction_from_governance(self, envelope: dict[str, Any]) -> str:
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        target = decision.get("target") if isinstance(decision.get("target"), dict) else {}
+
+        sections: list[str] = ["Выполни согласованный handoff от Tech Lead."]
+        summary = str(envelope.get("summary", "")).strip()
+        if summary:
+            sections.append(f"Краткая цель: {summary}")
+        scope = str(result.get("scope", "")).strip()
+        if scope:
+            sections.append(f"Область: {scope}")
+        reason = str(target.get("reason", "")).strip()
+        if reason:
+            sections.append(f"Контекст handoff: {reason}")
+
+        acceptance = result.get("acceptance_criteria")
+        if isinstance(acceptance, list):
+            cleaned = [str(item).strip() for item in acceptance if str(item).strip()]
+            if cleaned:
+                sections.append("Критерии готовности:\n- " + "\n- ".join(cleaned[:8]))
+
+        constraints = result.get("constraints")
+        if isinstance(constraints, list):
+            cleaned = [str(item).strip() for item in constraints if str(item).strip()]
+            if cleaned:
+                sections.append("Ограничения:\n- " + "\n- ".join(cleaned[:6]))
+
+        return "\n\n".join(section for section in sections if section).strip()
+
+    def _resolve_execution_handoff_agent(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        target: dict[str, Any],
+    ) -> str:
+        raw_ref = str(target.get("agent") or "").strip()
+        raw_key = str(target.get("agent_key") or "").strip()
+        resolved = self._resolve_configured_agent_name(
+            run=run,
+            raw_ref=raw_ref,
+            raw_key=raw_key,
+        )
+        if resolved and resolved != raw_ref:
+            return resolved
+        if resolved and any(
+            item.get("name") == resolved
+            for item in (run.config.get("available_execution_agents", []) if isinstance(run.config, dict) else [])
+            if isinstance(item, dict)
+        ):
+            return resolved
+
+        normalized_ref = self._normalize_governance_label(raw_ref)
+        if (
+            self._classify_execution_agent_kind(step_model.agent_name) == "implementation"
+            and normalized_ref in {"developer", "backend developer", "frontend developer", "engineer", "executor"}
+        ):
+            return step_model.agent_name
+        return resolved
+
+    def _derive_invalid_execution_plan_reason(
+        self,
+        *,
+        run: RunModel,
+        step_defs: list[dict[str, Any]],
+        requested_agent: str,
+    ) -> str | None:
+        if not step_defs:
+            return None
+
+        kinds = [self._classify_planned_step_kind(step_def) for step_def in step_defs]
+        implementation_indices = [index for index, kind in enumerate(kinds) if kind == "implementation"]
+        first_implementation_index = implementation_indices[0] if implementation_indices else None
+        requires_implementation = self._task_requires_implementation(
+            task_text=str(getattr(run, "user_task", "") or ""),
+            requested_agent=requested_agent,
+        )
+
+        if requires_implementation and first_implementation_index is None:
+            selected_agents = ", ".join(
+                str(step_def.get("agent_name", "")).strip() for step_def in step_defs if step_def.get("agent_name")
+            )
+            return (
+                "Tech Lead вернул план без шага реализации. "
+                f"Для этой задачи требуется исполнитель-разработчик, но в плане указаны: {selected_agents}."
+            )
+
+        if first_implementation_index is not None:
+            invalid_prefix_agents = [
+                str(step_defs[index].get("agent_name", "")).strip()
+                for index, kind in enumerate(kinds)
+                if kind in {"review", "qa"} and index < first_implementation_index
+            ]
+            if invalid_prefix_agents:
+                return (
+                    "Tech Lead разместил review/QA шаг до реализации. "
+                    "Сначала должен идти шаг внедрения, затем проверка. "
+                    f"Некорректные шаги до реализации: {', '.join(invalid_prefix_agents)}."
+                )
+
+        return None
+
+    def _classify_planned_step_kind(self, step_def: dict[str, Any]) -> str:
+        agent_name = str(step_def.get("agent_name", "")).strip()
+        agent_kind = self._classify_execution_agent_kind(agent_name)
+        if agent_kind in {"review", "qa"}:
+            return agent_kind
+
+        planned_scope = " ".join(
+            filter(
+                None,
+                [
+                    str(step_def.get("title", "")).strip(),
+                    str(step_def.get("instruction", "")).strip(),
+                ],
+            )
+        ).lower()
+        implementation_markers = ("реализ", "implement", "внедр", "build", "созд", "доработ", "исправ")
+        architecture_markers = ("архитект", "design", "blueprint", "проектирован")
+
+        if any(marker in planned_scope for marker in architecture_markers) and not any(
+            marker in planned_scope for marker in implementation_markers
+        ):
+            return "architecture"
+        if any(marker in planned_scope for marker in implementation_markers):
+            return "implementation"
+
+        return agent_kind
+
+    def _task_requires_implementation(self, *, task_text: str, requested_agent: str) -> bool:
+        if self._classify_execution_agent_kind(requested_agent) == "implementation":
+            return True
+
+        normalized_task = (task_text or "").strip().lower()
+        implementation_markers = (
+            "реализ",
+            "внедр",
+            "доработ",
+            "исправ",
+            "integrat",
+            "implement",
+            "build",
+            "create",
+            "добав",
+        )
+        return any(marker in normalized_task for marker in implementation_markers)
+
+    def _classify_execution_agent_kind(self, agent_name: str) -> str:
+        normalized = self._normalize_governance_label(agent_name)
+        if any(marker in normalized for marker in ("review", "reviewer")):
+            return "review"
+        if any(marker in normalized for marker in ("qa", "test", "tester")):
+            return "qa"
+        if any(marker in normalized for marker in ("developer", "engineer", "frontend", "backend", "fullstack", "implement")):
+            return "implementation"
+        if "architect" in normalized or "architector" in normalized:
+            return "architecture"
+        return "general"
+
+    def _derive_validation_outcome(self, envelope: dict[str, Any]) -> str:
+        status = str(envelope.get("status", "")).strip().lower()
+        if status in {"blocked", "needs_retry"}:
+            return "blocked"
+
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        verdict = str(result.get("verdict", "")).strip().lower()
+        if verdict in {"approve", "approve_with_comments", "pass"}:
+            return "pass"
+        if verdict in {"request_changes", "fail"}:
+            return "fail"
+        if verdict in {"need_more_context", "blocked"}:
+            return "blocked"
+
+        if envelope.get("tests_passed") is True:
+            return "pass"
+        if envelope.get("tests_passed") is False:
+            return "fail"
+        if result.get("tests_passed") is True:
+            return "pass"
+        if result.get("tests_passed") is False:
+            return "fail"
+
+        failed_checks = result.get("failed_checks")
+        blocking_issues = result.get("blocking_issues")
+        if isinstance(failed_checks, list) and failed_checks:
+            return "fail"
+        if isinstance(blocking_issues, list) and blocking_issues:
+            return "fail"
+
+        summary = str(envelope.get("summary", "")).strip().lower()
+        if any(marker in summary for marker in ("неполная реализац", "request changes", "changes requested")):
+            return "fail"
+
+        return "pass"
+
+    def _derive_validation_blocked_reason(self, envelope: dict[str, Any]) -> str:
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        target = decision.get("target") if isinstance(decision.get("target"), dict) else {}
+        reason = str(target.get("reason", "")).strip()
+        if reason:
+            return reason
+
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        context_gaps = result.get("context_gaps")
+        if isinstance(context_gaps, list):
+            cleaned = [str(item).strip() for item in context_gaps if str(item).strip()]
+            if cleaned:
+                return "Недостаточно данных для validation-step: " + "; ".join(cleaned[:5])
+
+        open_questions = result.get("open_questions")
+        if isinstance(open_questions, list):
+            cleaned = [str(item).strip() for item in open_questions if str(item).strip()]
+            if cleaned:
+                return "Недостаточно данных для validation-step: " + "; ".join(cleaned[:5])
+
+        summary = str(envelope.get("summary", "")).strip()
+        if summary:
+            return summary
+        return "Validation step is blocked by missing context"
+
+    async def _find_previous_implementation_agent_name(self, *, run_id: str, current_order: int) -> str | None:
+        stmt = (
+            select(StepModel)
+            .where(StepModel.run_id == run_id, StepModel.order < current_order)
+            .order_by(StepModel.order.desc())
+        )
+        previous_steps = (await self.session.execute(stmt)).scalars().all()
+        for step in previous_steps:
+            if self._classify_execution_agent_kind(step.agent_name) == "implementation":
+                return step.agent_name
+        return None
+
+    def _build_validation_retry_step_defs(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        agent_name: str,
+        target: dict[str, Any],
+        envelope: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        fix_instruction = str(target.get("instruction", "")).strip() or self._build_validation_fix_instruction(envelope)
+        context = self._build_run_execution_context(run)
+        retry_instruction = (
+            "Повтори проверку после исправлений. Используй предыдущие findings и проверь, что замечания устранены."
+        )
+        return [
+            {
+                "agent_name": agent_name,
+                "title": str(target.get("title") or "Rework").strip() or "Rework",
+                "instruction": fix_instruction,
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": "",
+                    "execution_plan_step": True,
+                    "rework_requested_by_step_id": step_model.id,
+                    **context,
+                },
+            },
+            {
+                "agent_name": step_model.agent_name,
+                "title": str(step_model.title or "Validation").strip() or "Validation",
+                "instruction": retry_instruction,
+                "input_data": {
+                    **(step_model.input_data if isinstance(step_model.input_data, dict) else {}),
+                    "phase": "execution",
+                    "validation_retry": True,
+                    "retry_from_step_id": step_model.id,
+                    **context,
+                },
+            },
+        ]
+
+    def _build_validation_fix_instruction(self, envelope: dict[str, Any]) -> str:
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        required_fixes = result.get("required_fixes")
+        if isinstance(required_fixes, list):
+            cleaned = [str(item).strip() for item in required_fixes if str(item).strip()]
+            if cleaned:
+                return "Исправь замечания QA/Code Review:\n- " + "\n- ".join(cleaned[:8])
+
+        findings = result.get("findings")
+        if isinstance(findings, list):
+            proposals: list[str] = []
+            for item in findings:
+                if not isinstance(item, dict):
+                    continue
+                proposal = str(item.get("proposal", "")).strip()
+                if proposal:
+                    proposals.append(proposal)
+            if proposals:
+                return "Исправь замечания review:\n- " + "\n- ".join(proposals[:8])
+
+        summary = str(envelope.get("summary", "")).strip()
+        if summary:
+            return f"Исправь замечания validation-step: {summary}"
+        return "Исправь замечания validation-step и верни обновлённый результат."
+
+    def _resolve_validation_handoff_agent(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        target: dict[str, Any],
+    ) -> str | None:
+        raw_ref = str(target.get("agent") or "").strip()
+        raw_key = str(target.get("agent_key") or "").strip()
+        resolved = self._resolve_configured_agent_name(run=run, raw_ref=raw_ref, raw_key=raw_key)
+        if resolved and self._classify_execution_agent_kind(resolved) == "implementation":
+            return resolved
+        return None
+
+    def _resolve_configured_agent_name(
+        self,
+        *,
+        run: RunModel | None,
+        raw_ref: str,
+        raw_key: str,
+        step_model: StepModel | None = None,
+    ) -> str:
+        ref = raw_ref.strip()
+        key = raw_key.strip()
+        normalized_key = self._normalize_agent_context_key(key)
+        normalized_ref_key = self._normalize_agent_context_key(ref)
+        config_sources: list[dict[str, Any]] = []
+        run_config = getattr(run, "config", None)
+        if isinstance(run_config, dict):
+            for config_key in ("available_agents", "available_execution_agents"):
+                candidate = run_config.get(config_key)
+                if isinstance(candidate, list):
+                    config_sources.extend(item for item in candidate if isinstance(item, dict))
+
+        if not config_sources and step_model is not None:
+            input_data = step_model.input_data if isinstance(step_model.input_data, dict) else {}
+            for config_key in ("available_agents", "available_execution_agents"):
+                candidate = input_data.get(config_key)
+                if isinstance(candidate, list):
+                    config_sources.extend(item for item in candidate if isinstance(item, dict))
+
+        ref_normalized = self._normalize_governance_label(ref)
+        for item in config_sources:
+            item_key = str(item.get("key", "")).strip()
+            item_key_normalized = self._normalize_agent_context_key(item_key)
+            item_id = str(item.get("id", "")).strip()
+            item_name = str(item.get("name", "")).strip()
+            item_name_normalized = self._normalize_governance_label(item_name)
+            if normalized_key and normalized_key == item_key_normalized:
+                return item_name
+            if normalized_ref_key and normalized_ref_key == item_key_normalized:
+                return item_name
+            if ref and ref == item_id:
+                return item_name
+            if ref and ref == item_name:
+                return item_name
+            if ref_normalized and ref_normalized == item_name_normalized:
+                return item_name
+        return ref
+
+    def _normalize_agent_context_key(self, value: str) -> str:
+        cleaned = re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-")
+        return cleaned
+
+    def _extract_governance_open_questions(self, envelope: dict[str, Any]) -> list[str]:
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        questions: list[str] = []
+        for key in ("open_questions", "questions"):
+            candidate = result.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                questions.append(candidate.strip())
+            elif isinstance(candidate, list):
+                questions.extend(
+                    str(item).strip()
+                    for item in candidate
+                    if isinstance(item, str) and item.strip()
+                )
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for question in questions:
+            normalized = question.casefold()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            deduped.append(question)
+        return deduped[:10]
+
+    def _derive_governance_blocking_reason(self, envelope: dict[str, Any]) -> str:
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
+        target = decision.get("target") if isinstance(decision.get("target"), dict) else {}
+        for key in ("clarification_request", "missing_information", "questions"):
+            candidate = result.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+            if isinstance(candidate, list):
+                items = [str(item).strip() for item in candidate if str(item).strip()]
+                if items:
+                    return "Нужно уточнение:\n- " + "\n- ".join(items[:8])
+        reason = str(target.get("reason", "")).strip()
+        if reason:
+            return reason
+        summary = str(envelope.get("summary", "")).strip()
+        if summary:
+            return summary
+        return "Для продолжения запуска нужно уточнение пользователя."
+
+    def _store_governance_clarification_state(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        envelope: dict[str, Any],
+        blocking_reason: str,
+    ) -> None:
+        if not isinstance(run.config, dict):
+            run.config = {}
+        config = dict(run.config)
+        config["clarification_questions"] = self._extract_governance_open_questions(envelope)
+        config["clarification_requested_by"] = step_model.agent_name
+        config["clarification_blocked_reason"] = blocking_reason[:2000]
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        diagnostics: list[str] = []
+        for key in ("missing_information", "system_constraints", "diagnostics"):
+            candidate = result.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                diagnostics.append(candidate.strip())
+            elif isinstance(candidate, list):
+                diagnostics.extend(
+                    str(item).strip()
+                    for item in candidate
+                    if isinstance(item, str) and item.strip()
+                )
+        if diagnostics:
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in diagnostics:
+                normalized = item.casefold()
+                if normalized in seen:
+                    continue
+                seen.add(normalized)
+                deduped.append(item)
+            config["clarification_diagnostics"] = deduped[:10]
+        run.config = config
+
+    def _clear_governance_clarification_state(self, run: RunModel) -> None:
+        if not isinstance(run.config, dict):
+            return
+        config = dict(run.config)
+        changed = False
+        for key in (
+            "clarification_questions",
+            "clarification_requested_by",
+            "clarification_blocked_reason",
+            "clarification_diagnostics",
+        ):
+            if key in config:
+                config.pop(key, None)
+                changed = True
+        if changed:
+            run.config = config
+
+    def _update_run_display_title_from_governance(self, run: RunModel, envelope: dict[str, Any]) -> None:
+        if not isinstance(run.config, dict):
+            return
+        result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
+        for key in ("run_title", "title", "task_title"):
+            candidate = result.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                run.config = {**run.config, "display_title": candidate.strip()[:96]}
+                return
+        summary = str(envelope.get("summary", "")).strip()
+        if summary:
+            short_summary = summary[:96].rstrip()
+            run.config = {**run.config, "display_title": short_summary}
+
+    def _build_run_execution_context(self, run: RunModel) -> dict[str, Any]:
+        if not isinstance(run.config, dict):
+            return {}
+        context: dict[str, Any] = {}
+        for key in ("project_context", "input_files"):
+            value = run.config.get(key)
+            if value is not None:
+                context[key] = value
+        for key in ("available_agents", "available_execution_agents"):
+            value = run.config.get(key)
+            if value is not None:
+                context[key] = value
+        return context
 
     def _extract_governance_envelope(
         self,
@@ -3305,6 +4683,16 @@ class SequentialExecutor:
 
 class ExecutionError(Exception):
     """Error during step execution."""
+
+
+def _compact_governance_instruction(kind: str) -> str:
+    normalized = " ".join((kind or "").strip().lower().split())
+    if normalized in {"techlead", "tech_lead", "tech lead"}:
+        return (
+            "Проанализируй результат Business Architect и выбери минимально необходимую стратегию исполнения. "
+            "Если информации недостаточно, запроси уточнение через blocked/needs_retry."
+        )
+    return "Проведи governance-анализ строго в agent_result_v1."
 
 
 def _uuid() -> str:

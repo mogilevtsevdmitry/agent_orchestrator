@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, Github } from "lucide-react";
+import { Link } from "react-router-dom";
 import type { AgentResponse, CreateRunRequest } from "@/lib/api-client";
 import { DirectoryPickerInput } from "@/components/shared/directory-picker-dialog";
 import { TaskMarkdownEditor } from "@/components/runs/task-markdown-editor";
@@ -14,7 +15,7 @@ interface QuickRunFormProps {
   submittingLabel: string;
   cancelLabel: string;
   onCancel: () => void;
-  onSubmit: (payload: CreateRunRequest) => void;
+  onSubmit: (payload: CreateRunRequest) => Promise<void>;
   t: (key: string, params?: Record<string, string | number>) => string;
   variant?: "compact" | "workspace";
 }
@@ -170,6 +171,24 @@ export function QuickRunForm({
     return t("createRun.draftIdle");
   }, [draftState, t]);
 
+  const hasWorkspaces = (workspacesQuery.data?.length ?? 0) > 0;
+
+  function clearDraft() {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem(QUICK_RUN_DRAFT_KEY);
+    }
+    setTask("");
+    setSelectedAgent("");
+    setSelectedWorkspace("");
+    setSourceMode("none");
+    setLocalPath("");
+    setSelectedConnection("");
+    setSelectedRepository("");
+    setBranchName("");
+    setInputFiles([]);
+    setDraftState("idle");
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     const payload: CreateRunRequest = {
@@ -201,7 +220,8 @@ export function QuickRunForm({
               }
             : undefined,
     };
-    onSubmit(payload);
+    await onSubmit(payload);
+    clearDraft();
   }
 
   return (
@@ -273,6 +293,17 @@ export function QuickRunForm({
                 ))}
               </select>
               <p className="mt-1 text-xs text-muted-foreground">{t("createRun.workspaceHelp")}</p>
+              {!hasWorkspaces && (
+                <div className="mt-2 rounded-lg border border-border bg-background/60 px-3 py-2">
+                  <p className="text-xs text-muted-foreground">{t("createRun.workspaceEmptyHelp")}</p>
+                  <Link
+                    to="/settings"
+                    className="mt-2 inline-flex items-center rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+                  >
+                    {t("createRun.workspaceCreateAction")}
+                  </Link>
+                </div>
+              )}
               {sourceMode !== "none" && !selectedWorkspace && (
                 <p className="mt-1 text-xs text-red-400">{t("createRun.workspaceRequiredForProject")}</p>
               )}

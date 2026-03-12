@@ -60,6 +60,10 @@ class ApprovalDecision(BaseModel):
     comment: str = ""
 
 
+class ResumeRunRequest(BaseModel):
+    comment: str = ""
+
+
 # ── Pipeline ────────────────────────────────────────
 
 

@@ -47,6 +47,7 @@ export function EventsTab({ runId }: EventsTabProps) {
 
   return (
     <div className="rounded-xl border border-border bg-card overflow-hidden">
+      <div className="overflow-x-auto scrollbar-hidden">
       <table className="w-full">
         <thead>
           <tr className="border-b border-border bg-muted/50">
@@ -84,6 +85,7 @@ export function EventsTab({ runId }: EventsTabProps) {
           })}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

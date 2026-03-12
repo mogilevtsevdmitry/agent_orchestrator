@@ -63,6 +63,7 @@ export function UsageTab({ runId }: UsageTabProps) {
       {/* Per-step table */}
       {usage.steps.length > 0 && (
         <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="overflow-x-auto scrollbar-hidden">
           <table className="w-full">
             <thead>
               <tr className="border-b border-border bg-muted/50">
@@ -96,6 +97,7 @@ export function UsageTab({ runId }: UsageTabProps) {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       )}
     </div>

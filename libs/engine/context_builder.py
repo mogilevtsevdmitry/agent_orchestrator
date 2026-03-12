@@ -19,9 +19,6 @@ class ContextBuilder:
     GOVERNANCE_AGENT_NAMES: ClassVar[set[str]] = {
         "business architect",
         "tech lead",
-        "sql architect",
-        "sql architector",
-        "senior backend architect",
     }
 
     def build(
@@ -73,7 +70,7 @@ class ContextBuilder:
         # Task instruction
         messages.append(LLMMessage(role="user", content=step.instruction))
 
-        action_contract = self._build_action_contract(agent)
+        action_contract = self._build_action_contract(agent, step)
         if action_contract:
             messages.append(
                 LLMMessage(
@@ -93,7 +90,7 @@ class ContextBuilder:
         return ""
 
     @staticmethod
-    def _build_action_contract(agent: AgentSchema) -> str:
+    def _build_action_contract(agent: AgentSchema, step: StepSchema) -> str:
         if ContextBuilder._is_governance_agent(agent):
             return ContextBuilder._build_governance_contract(agent)
 
@@ -155,7 +152,7 @@ class ContextBuilder:
         if not available_actions:
             return ""
 
-        return (
+        contract = (
             "If real side effects are required, return STRICT JSON object with optional "
             "`actions` array. Do not emit XML-like `<tool_call>` blocks. "
             "For GitHub repositories, use `github.repo.read` instead of `system.file.read`. "
@@ -166,6 +163,40 @@ class ContextBuilder:
             "Allowed action objects for this agent:\n"
             + "\n".join(available_actions)
             + "\nDo not claim external action success in plain text without a matching action."
+        )
+        execution_phase_contract = ContextBuilder._build_execution_phase_contract(step)
+        if execution_phase_contract:
+            contract += "\n" + execution_phase_contract
+        return contract
+
+    @staticmethod
+    def _build_execution_phase_contract(step: StepSchema) -> str:
+        input_data = step.input_data if isinstance(step.input_data, dict) else {}
+        if str(input_data.get("phase", "")).strip() != "execution":
+            return ""
+
+        title = str(step.title or "").strip().lower()
+        instruction = str(step.instruction or "").strip().lower()
+        combined = f"{title}\n{instruction}"
+
+        if any(marker in combined for marker in ("архитект", "design", "blueprint", "проектирован")) and not any(
+            marker in combined for marker in ("реализ", "implement", "внедр", "build", "созд")
+        ):
+            return (
+                "This is an execution-phase architecture/design step. "
+                "Return the final architecture package in this step. "
+                "Do not hand off to another executor from this step. "
+                "Do not emit `recommended_executor_role` or `decision.target.agent` that delegates further work. "
+                "If you need project context first, you may read it, but the final answer of this step must be the design package itself."
+            )
+
+        return (
+            "This is an execution-phase implementation step. You are already the assigned executor. "
+            "Do not return only architecture, blueprint, planning notes, `recommended_executor_role`, or `decision.target.agent` for another developer. "
+            "You may inspect the project first, but within the same step you must proceed to real implementation actions such as "
+            "`system.file.write` and/or `system.shell.run`. "
+            "If `Execution context.project_context.source_type` is `local_path`, prefer local project actions over GitHub repository actions. "
+            "Do not finish the step after read-only inspection."
         )
 
     @staticmethod
@@ -183,14 +214,26 @@ class ContextBuilder:
             f"{agent_name} must return ONLY a strict JSON object in `agent_result_v1` format. "
             "No markdown, no prose outside JSON, no fenced code blocks, no XML-like tool calls. "
             "This is a governance/pre-analysis step: `actions` must always be an empty array. "
+            "Business Architect and Tech Lead must decide whether the task can be executed now, "
+            "whether clarification is required, and whether one executor is enough or a pipeline is needed. "
+            "Business Architect must always hand off to Tech Lead using "
+            "`Execution context.available_agents[*].key` and set `decision.target.agent_key` to the exact key of Tech Lead. "
+            "Tech Lead must use only agent keys from `Execution context.available_execution_agents[*].key` when assigning executors. "
+            "Set `decision.target.agent_key` and `result.execution_plan[*].agent_key` to those exact keys from the system list. "
+            "Do not invent new agent names or generic roles that are missing in the system. "
+            "If none of the listed executors fit, return `blocked` or `needs_retry` instead of fabricating a role. "
+            "If clarification is required, set status=`blocked` or `needs_retry`, add concrete missing questions "
+            "in `result.questions` or `result.missing_information`, and explain the reason in `decision.target.reason`. "
+            "If Tech Lead chooses pipeline mode, return `result.execution_plan` as an array of steps with "
+            "`agent_key`, `title`, and `instruction`. "
             "Use this exact shape:\n"
             "{"
             '"version":"agent_result_v1",'
             f'"agent_role":"{agent_name}",'
             '"status":"success|blocked|needs_retry|failed|handoff",'
             '"summary":"...",'
-            '"result":{"task_type":"...","scope":"...","constraints":[],"acceptance_criteria":[],"risks":[]},'
-            '"decision":{"type":"handoff|complete_step|blocked|needs_retry|fail_step","target":{"agent":"...","mode":"single_agent|pipeline","reason":"..."}},"actions":[]'
+            '"result":{"task_type":"...","scope":"...","title":"...","constraints":[],"acceptance_criteria":[],"risks":[],"questions":[],"missing_information":[],"execution_plan":[{"agent_key":"...","title":"...","instruction":"..."}]},'
+            '"decision":{"type":"handoff|complete_step|blocked|needs_retry|fail_step","target":{"agent_key":"...","agent":"...","mode":"single_agent|pipeline","reason":"..."}},"actions":[]'
             "}\n"
             "If information is missing, reflect it in `result` and `decision`, but still stay inside the JSON envelope."
         )

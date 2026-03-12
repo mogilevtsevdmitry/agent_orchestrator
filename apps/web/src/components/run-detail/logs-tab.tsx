@@ -54,7 +54,7 @@ export function LogsTab({ runId }: LogsTabProps) {
         </div>
       ) : (
         <div className="rounded-xl border border-border bg-card overflow-hidden">
-          <div className="divide-y divide-border">
+          <div className="divide-y divide-border overflow-y-auto scrollbar-hidden">
             {logs.map((log) => (
               <div key={log.id} className="px-4 py-3 flex items-start gap-3">
                 <span

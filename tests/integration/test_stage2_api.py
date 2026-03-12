@@ -118,11 +118,61 @@ class TestCreateRunOrchestration:
         steps = (
             await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
         ).scalars().all()
-        assert [step.agent_name for step in steps] == [
-            "Business Architect",
-            "Tech Lead",
-            "Frontend Developer",
-        ]
+        assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
+        assert data["display_title"] == "Implement feature"
+
+    async def test_create_run_prefers_developer_over_review_agent(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Business Architect")
+        await _seed_agent(db_session, "Tech Lead")
+        await _seed_agent(db_session, "Code Review")
+        await _seed_agent(db_session, "QA")
+        await _seed_agent(db_session, "Frontend Developer")
+
+        resp = await api_client.post("/api/v1/runs", json={"user_task": "Implement audit logging"})
+
+        assert resp.status_code == 201
+        steps = (
+            await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
+
+    async def test_create_run_includes_available_execution_agents_in_governance_context(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Business Architect")
+        await _seed_agent(db_session, "Tech Lead")
+        await _seed_agent(db_session, "Frontend Developer")
+        await _seed_agent(db_session, "QA")
+        await _seed_agent(db_session, "Code Review")
+        await _seed_agent(db_session, "SQL Architect")
+        await _seed_agent(db_session, "Senior Backend Architect")
+
+        resp = await api_client.post("/api/v1/runs", json={"user_task": "Implement audit logging"})
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        names = [item["name"] for item in run.config["available_execution_agents"]]
+        keys = [item["key"] for item in run.config["available_execution_agents"]]
+        assert names == ["Code Review", "Frontend Developer", "QA", "SQL Architect", "Senior Backend Architect"]
+        assert keys == ["code-review", "frontend-developer", "qa", "sql-architect", "senior-backend-architect"]
+
+        steps = (
+            await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert steps[0].input_data["available_execution_agents"][0]["name"] == "Code Review"
+        assert steps[1].input_data["available_execution_agents"][1]["name"] == "Frontend Developer"
+        assert "tech-lead" in [item["key"] for item in steps[0].input_data["available_agents"]]
 
     async def test_create_run_idempotency_key(self, api_client: AsyncClient, db_session: AsyncSession):
         _override_db(db_session)
@@ -270,6 +320,75 @@ class TestRetryRun:
         assert resp.status_code == 404
 
 
+@pytest.mark.asyncio
+class TestRetryRunStep:
+
+    async def test_retry_failed_step(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session, status="failed")
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.status = "failed"
+        step.error = "Shell command timed out after 30s"
+        step.failure_reason = "Shell command timed out after 30s"
+        step.output_summary = "timeout"
+        step.started_at = step.completed_at = None
+        next_step = StepModel(
+            id=str(uuid.uuid4()),
+            run_id=run_id,
+            agent_name="QA",
+            instruction="validate",
+            order=1,
+            status="pending",
+        )
+        db_session.add(next_step)
+        await db_session.commit()
+
+        _override_db(db_session)
+
+        resp = await api_client.post(f"/api/v1/runs/{run_id}/steps/{step_id}/retry")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ready"
+        assert data["retry_count"] == 1
+
+        refreshed_step = await db_session.get(StepModel, step_id)
+        assert refreshed_step is not None
+        await db_session.refresh(refreshed_step)
+        assert refreshed_step.status == "pending"
+        assert refreshed_step.error is None
+        assert refreshed_step.failure_reason is None
+        assert refreshed_step.output_summary == ""
+        assert refreshed_step.retry_count == 1
+
+        refreshed_run = await db_session.get(RunModel, run_id)
+        assert refreshed_run is not None
+        await db_session.refresh(refreshed_run)
+        assert refreshed_run.status == "ready"
+
+    async def test_retry_failed_step_requires_failed_run(
+        self, api_client: AsyncClient, db_session: AsyncSession
+    ):
+        run_id, step_id = await _seed_run(db_session, status="running")
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.status = "failed"
+        await db_session.commit()
+
+        _override_db(db_session)
+
+        resp = await api_client.post(f"/api/v1/runs/{run_id}/steps/{step_id}/retry")
+        assert resp.status_code == 400
+
+    async def test_retry_failed_step_requires_failed_step(
+        self, api_client: AsyncClient, db_session: AsyncSession
+    ):
+        run_id, step_id = await _seed_run(db_session, status="failed")
+        _override_db(db_session)
+
+        resp = await api_client.post(f"/api/v1/runs/{run_id}/steps/{step_id}/retry")
+        assert resp.status_code == 400
+
+
 # ── Replan endpoint ───────────────────────────────────
 
 
@@ -315,6 +434,48 @@ class TestResumeRun:
         run = await db_session.get(RunModel, run_id)
         assert run is not None
         assert run.status == "ready"
+
+    async def test_resume_paused_persists_comment_for_next_step(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        run_id, step_id = await _seed_run(db_session, status="paused")
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.status = "completed"
+        next_step = StepModel(
+            id=str(uuid.uuid4()),
+            run_id=run_id,
+            agent_name="Tech Lead",
+            instruction="Need clarification",
+            order=1,
+            status="pending",
+            input_data={},
+        )
+        db_session.add(next_step)
+        await db_session.commit()
+
+        _override_db(db_session)
+
+        resp = await api_client.post(
+            f"/api/v1/runs/{run_id}/resume?comment=%D0%9D%D1%83%D0%B6%D0%BD%D0%BE%20%D0%BB%D0%BE%D0%B3%D0%B8%D1%80%D0%BE%D0%B2%D0%B0%D1%82%D1%8C%20%D1%82%D0%B0%D0%BA%D0%B6%D0%B5%20%D0%B2%D1%85%D0%BE%D0%B4%20%D1%87%D0%B5%D1%80%D0%B5%D0%B7%20refresh%20token",
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "queued"
+
+        run = await db_session.get(RunModel, run_id)
+        assert run is not None
+        await db_session.refresh(run)
+        assert run.status == "ready"
+        assert run.config["clarifications"][0]["comment"] == "Нужно логировать также вход через refresh token"
+
+        refreshed_next_step = await db_session.get(StepModel, next_step.id)
+        assert refreshed_next_step is not None
+        await db_session.refresh(refreshed_next_step)
+        assert refreshed_next_step.input_data["user_clarifications"] == [
+            "Нужно логировать также вход через refresh token"
+        ]
 
 
 # ── Enhanced artifact model ───────────────────────────

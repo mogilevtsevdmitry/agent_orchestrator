@@ -20,6 +20,7 @@ export interface AgentResponse {
 export interface RunResponse {
   id: string;
   user_task: string;
+  display_title: string | null;
   idempotency_key: string | null;
   status: string;
   config: Record<string, unknown>;
@@ -215,6 +216,14 @@ export interface CreateRunRequest {
   input_files?: RunInputFileInput[];
   project_source?: RunProjectSourceInput;
   config?: Record<string, unknown>;
+}
+
+export interface ResumeRunRequest {
+  comment?: string;
+}
+
+export interface RetryRunStepRequest {
+  step_id: string;
 }
 
 export interface RunInputFileInput {
@@ -802,8 +811,14 @@ export const api = {
     request<RunResponse[]>(`/api/v1/runs${buildQuery(params as Record<string, string | number | undefined>)}`),
   getRun: (id: string) => request<RunDetailResponse>(`/api/v1/runs/${id}`),
   pauseRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/pause`, { method: "POST" }),
-  resumeRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/resume`, { method: "POST" }),
+  resumeRun: (id: string, data?: ResumeRunRequest) =>
+    request<RunResponse>(
+      `/api/v1/runs/${id}/resume${buildQuery({ comment: data?.comment || undefined })}`,
+      { method: "POST" }
+    ),
   cancelRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/cancel`, { method: "POST" }),
+  retryRunStep: (id: string, stepId: string) =>
+    request<RunResponse>(`/api/v1/runs/${id}/steps/${stepId}/retry`, { method: "POST" }),
   getRunSteps: (id: string) => request<StepResponse[]>(`/api/v1/runs/${id}/steps`),
   getRunEvents: (id: string) => request<EventResponse[]>(`/api/v1/runs/${id}/events`),
   getRunLogs: (id: string, level?: string) =>

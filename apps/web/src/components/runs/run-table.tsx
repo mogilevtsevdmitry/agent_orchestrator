@@ -19,6 +19,7 @@ export function RunTable({ runs }: RunTableProps) {
 
   return (
     <div className="rounded-xl border border-border bg-card overflow-hidden">
+      <div className="overflow-x-auto scrollbar-hidden">
       <table className="w-full">
         <thead>
           <tr className="border-b border-border bg-muted/50">
@@ -39,7 +40,7 @@ export function RunTable({ runs }: RunTableProps) {
                 <TruncatedId id={run.id} />
               </td>
               <td className="px-4 py-3">
-                <span className="text-sm">{truncate(run.user_task, 60)}</span>
+                <span className="text-sm">{truncate(run.display_title || run.user_task, 60)}</span>
               </td>
               <td className="px-4 py-3">
                 <StatusBadge status={run.status} />
@@ -51,6 +52,7 @@ export function RunTable({ runs }: RunTableProps) {
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }

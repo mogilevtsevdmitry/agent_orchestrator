@@ -16,7 +16,7 @@ export const STATUS_COLORS: Record<string, { bg: string; text: string; dot: stri
 export const RUN_ACTIONS: Record<string, string[]> = {
   created: ["cancel"], planning: [], ready: ["cancel"],
   running: ["pause", "cancel"], paused: ["resume", "cancel"],
-  completed: [], failed: [], cancelled: [],
+  completed: [], failed: ["retry_step"], cancelled: [],
 };
 
 export const POLLING = {

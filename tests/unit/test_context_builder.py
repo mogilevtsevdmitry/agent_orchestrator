@@ -68,3 +68,18 @@ def test_governance_agent_gets_strict_json_contract_without_actions() -> None:
 
     assert any("agent_result_v1" in message.content for message in messages)
     assert any("actions` must always be an empty array" in message.content for message in messages)
+
+
+def test_execution_step_gets_phase_aware_implementation_contract() -> None:
+    agent = _make_agent(tool_grants=["system.file_write", "system.file_read"])
+    step = StepSchema(
+        run_id="run-1",
+        title="Реализация",
+        instruction="Реализовать модуль логирования",
+        input_data={"phase": "execution", "project_context": {"source_type": "local_path"}},
+    )
+
+    messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
+
+    assert any("You are already the assigned executor" in message.content for message in messages)
+    assert any("prefer local project actions over GitHub repository actions" in message.content for message in messages)

@@ -89,18 +89,17 @@ export function CreateRunDialog({ open, onOpenChange }: CreateRunDialogProps) {
               cancelLabel={t("createRun.cancel")}
               variant="compact"
               onCancel={() => onOpenChange(false)}
-              onSubmit={(payload) =>
-                createRunMutation.mutate(payload, {
-                  onSuccess: (run) => {
-                    onOpenChange(false);
-                    setTask("");
-                    navigate(`/runs/${run.id}`);
-                  },
-                  onError: () => {
-                    toast.error(t("runs.failedToLoad"));
-                  },
-                })
-              }
+              onSubmit={async (payload) => {
+                try {
+                  const run = await createRunMutation.mutateAsync(payload);
+                  onOpenChange(false);
+                  setTask("");
+                  navigate(`/runs/${run.id}`);
+                } catch {
+                  toast.error(t("runs.failedToLoad"));
+                  throw new Error("create_run_failed");
+                }
+              }}
               t={t}
             />
           ) : (

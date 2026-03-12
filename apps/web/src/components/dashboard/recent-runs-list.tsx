@@ -40,7 +40,7 @@ export function RecentRunsList({ runs }: RecentRunsListProps) {
               className="flex items-center gap-4 px-6 py-3.5 hover:bg-muted/50 cursor-pointer transition-colors"
             >
               <StatusBadge status={run.status} />
-              <span className="flex-1 text-sm truncate">{truncate(run.user_task, 60)}</span>
+              <span className="flex-1 text-sm truncate">{truncate(run.display_title || run.user_task, 60)}</span>
               <RelativeTime date={run.created_at} />
             </div>
           ))}
