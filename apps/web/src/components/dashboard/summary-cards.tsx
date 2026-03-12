@@ -1,4 +1,4 @@
-import { Activity, Heart, PlayCircle, ShieldCheck } from "lucide-react";
+import { Heart, PauseCircle, PlayCircle, ShieldCheck } from "lucide-react";
 import type { RunResponse } from "@/lib/api-client";
 import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -10,7 +10,7 @@ interface SummaryCardsProps {
 }
 
 interface CardProps {
-  icon: typeof Activity;
+  icon: typeof Heart;
   title: string;
   value: string | number;
   valueClassName?: string;
@@ -31,21 +31,23 @@ function StatCard({ icon: Icon, title, value, valueClassName }: CardProps) {
 export function SummaryCards({ runs, pendingApprovals, health }: SummaryCardsProps) {
   const { t } = useTranslation();
   const activeCount = runs.filter((r) =>
-    ["running", "planning", "ready"].includes(r.status)
+    ["created", "planning", "ready", "running"].includes(r.status)
   ).length;
+  const pausedCount = runs.filter((r) => r.status === "paused").length;
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-      <StatCard
-        icon={Activity}
-        title={t("dashboard.totalRuns")}
-        value={runs.length}
-      />
       <StatCard
         icon={PlayCircle}
         title={t("dashboard.activeRuns")}
         value={activeCount}
         valueClassName={activeCount > 0 ? "text-amber-600 dark:text-amber-400" : undefined}
+      />
+      <StatCard
+        icon={PauseCircle}
+        title={t("dashboard.pausedRuns")}
+        value={pausedCount}
+        valueClassName={pausedCount > 0 ? "text-violet-600 dark:text-violet-400" : undefined}
       />
       <StatCard
         icon={ShieldCheck}

@@ -8,11 +8,13 @@ import { RecentRunsList } from "./recent-runs-list";
 
 export function DashboardPage() {
   const { t } = useTranslation();
-  const runsQuery = useRuns({ limit: 10 });
+  const recentRunsQuery = useRuns({ limit: 10 });
+  const allRunsQuery = useRuns();
   const approvalsQuery = useApprovals("pending");
   const healthQuery = useHealth();
 
-  const runs = runsQuery.data ?? [];
+  const recentRuns = recentRunsQuery.data ?? [];
+  const allRuns = allRunsQuery.data ?? [];
   const pendingApprovals = approvalsQuery.data?.length ?? 0;
   const isHealthy =
     healthQuery.data?.status === "ok" || healthQuery.data?.status === "healthy";
@@ -24,11 +26,11 @@ export function DashboardPage() {
         description={t("dashboard.description")}
       />
       <SummaryCards
-        runs={runs}
+        runs={allRuns}
         pendingApprovals={pendingApprovals}
         health={isHealthy}
       />
-      <RecentRunsList runs={runs} />
+      <RecentRunsList runs={recentRuns} />
     </div>
   );
 }
