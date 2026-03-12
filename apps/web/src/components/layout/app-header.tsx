@@ -1,5 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Sun, Moon, Monitor, Check } from "lucide-react";
+import { Sun, Moon, Monitor, Check, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useHealth } from "@/hooks/use-health";
 import { useTheme } from "@/hooks/use-theme";
 import { useTranslation } from "@/lib/i18n";
@@ -20,15 +20,30 @@ function ThemeIcon({ theme }: { theme: Theme }) {
   return <Monitor className="h-4 w-4" />;
 }
 
-export function AppHeader() {
+interface AppHeaderProps {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+}
+
+export function AppHeader({ sidebarCollapsed, onToggleSidebar }: AppHeaderProps) {
   const { t } = useTranslation();
   const health = useHealth();
   const { theme, setTheme } = useTheme();
   const isHealthy = health.data?.status === "ok" || health.data?.status === "healthy";
+  const SidebarIcon = sidebarCollapsed ? PanelLeftOpen : PanelLeftClose;
 
   return (
     <header className="h-14 border-b border-border flex items-center justify-between px-6 bg-background flex-shrink-0">
-      <BreadcrumbNav />
+      <div className="flex min-w-0 items-center gap-3">
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          className="hidden rounded-lg p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground md:inline-flex"
+        >
+          <SidebarIcon className="h-4 w-4" />
+        </button>
+        <BreadcrumbNav />
+      </div>
       <div className="flex items-center gap-3">
         {/* Health indicator */}
         <div className="flex items-center gap-1.5" title={health.isLoading ? t("header.checkingHealth") : isHealthy ? t("header.systemHealthy") : t("header.systemUnhealthy")}>

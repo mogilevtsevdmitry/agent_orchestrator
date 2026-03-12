@@ -6,7 +6,6 @@ import { useState } from "react";
 import { useAgent, useEnableAgent, useDisableAgent, useUpdateAgent } from "@/hooks/use-agents";
 import { useTranslation } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { AgentEditFormDialog } from "./agent-edit-form-dialog";
 import { AgentPermissionsPanel } from "./agent-permissions-panel";
 
 const TAB_KEYS = ["overview", "prompt", "model", "permissions"] as const;
@@ -19,7 +18,6 @@ export function AgentDetailPage() {
   const enableMutation = useEnableAgent();
   const disableMutation = useDisableAgent();
   const updateMutation = useUpdateAgent();
-  const [editOpen, setEditOpen] = useState(false);
 
   if (agentQuery.isLoading) {
     return (
@@ -118,7 +116,7 @@ export function AgentDetailPage() {
               {agent.enabled ? t("agentDetail.disable") : t("agentDetail.enable")}
             </button>
             <button
-              onClick={() => setEditOpen(true)}
+              onClick={() => navigate(`/agents/${agent.id}/edit`)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-primary text-primary-foreground px-3 py-1.5 text-sm font-medium hover:bg-primary/90 transition-colors"
             >
               <Pencil className="h-3.5 w-3.5" />
@@ -293,11 +291,6 @@ export function AgentDetailPage() {
         </Tabs.Content>
       </Tabs.Root>
 
-      <AgentEditFormDialog
-        open={editOpen}
-        onOpenChange={setEditOpen}
-        agent={agent}
-      />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Bot, Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { useAgents, useScanAgents } from "@/hooks/use-agents";
@@ -6,14 +6,13 @@ import { useTranslation } from "@/lib/i18n";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { AgentCard } from "./agent-card";
-import { AgentEditFormDialog } from "./agent-edit-form-dialog";
 import { cn } from "@/lib/utils";
 
 export function AgentsPage() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const agentsQuery = useAgents();
   const scanMutation = useScanAgents();
-  const [createOpen, setCreateOpen] = useState(false);
 
   function handleScan() {
     scanMutation.mutate(undefined, {
@@ -45,7 +44,7 @@ export function AgentsPage() {
             {t("agents.scanDirectory")}
           </button>
           <button
-            onClick={() => setCreateOpen(true)}
+            onClick={() => navigate("/agents/new")}
             className="inline-flex items-center gap-2 rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium hover:bg-primary/90 transition-colors"
           >
             <Plus className="h-4 w-4" />
@@ -85,11 +84,6 @@ export function AgentsPage() {
           ))}
         </div>
       )}
-
-      <AgentEditFormDialog
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-      />
     </div>
   );
 }
