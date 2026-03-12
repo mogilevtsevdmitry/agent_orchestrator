@@ -8,6 +8,7 @@ import {
   MousePointer2,
   Save,
   Send,
+  Sparkles,
   Trash2,
   ZoomIn,
   ZoomOut,
@@ -18,6 +19,7 @@ import type {
   PipelineEdgeInput,
   PipelineNodeInput,
 } from "@/lib/api-client";
+import { api } from "@/lib/api-client";
 import {
   useCreatePipeline,
   useRunPipeline,
@@ -315,6 +317,7 @@ export function VisualPipelineBuilder({
 
   const [serverValidationErrors, setServerValidationErrors] = useState<string[]>([]);
   const [serverValidationWarnings, setServerValidationWarnings] = useState<string[]>([]);
+  const [isImprovingTask, setIsImprovingTask] = useState(false);
   const [inputFiles, setInputFiles] = useState<File[]>([]);
 
   const [nodes, setNodes] = useState<PipelineNodeInput[]>([
@@ -1322,6 +1325,29 @@ export function VisualPipelineBuilder({
 
   const hasAnyErrors = localValidation.errors.length > 0 || serverValidationErrors.length > 0;
 
+  const handleImproveTask = useCallback(async () => {
+    if (!userTask.trim()) {
+      toast.error(t("createRun.taskRequired"));
+      return;
+    }
+    setIsImprovingTask(true);
+    try {
+      const response = await api.improveRunTask({
+        task: userTask,
+        input_file_names: inputFiles.map((file) => {
+          const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath?.trim();
+          return relativePath || file.name;
+        }),
+      });
+      onUserTaskChange(response.improved_task);
+      toast.success(t("createRun.taskImproved"));
+    } catch {
+      toast.error(t("createRun.taskImproveFailed"));
+    } finally {
+      setIsImprovingTask(false);
+    }
+  }, [inputFiles, onUserTaskChange, t, userTask]);
+
   return (
     <div className="h-full min-h-0 grid grid-cols-[280px_minmax(0,1fr)_320px] bg-background">
       <div className="border-r border-border flex flex-col min-h-0">
@@ -1367,7 +1393,18 @@ export function VisualPipelineBuilder({
               className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm resize-none"
             />
 
-            <label className="block text-xs text-muted-foreground">{t("createRun.taskLabel")}</label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs text-muted-foreground">{t("createRun.taskLabel")}</label>
+              <button
+                type="button"
+                onClick={handleImproveTask}
+                disabled={isImprovingTask}
+                className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{isImprovingTask ? t("createRun.improvingTask") : t("createRun.improveTask")}</span>
+              </button>
+            </div>
             <textarea
               value={userTask}
               onChange={(event) => onUserTaskChange(event.target.value)}

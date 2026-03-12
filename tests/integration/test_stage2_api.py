@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -20,6 +21,7 @@ from libs.domain.db.models import (
     StepModel,
     WorkspaceModel,
 )
+from libs.providers.service import ProviderService
 from libs.registry.service import AgentRegistryService
 
 if TYPE_CHECKING:
@@ -141,6 +143,63 @@ class TestCreateRunOrchestration:
             await db_session.execute(select(StepModel).order_by(StepModel.order.asc()))
         ).scalars().all()
         assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
+
+    async def test_create_run_prefers_review_agent_for_review_only_task(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Business Architect")
+        await _seed_agent(db_session, "Tech Lead")
+        await _seed_agent(db_session, "Code Review")
+        await _seed_agent(db_session, "Frontend Developer")
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={"user_task": "Проведи код-ревью уже реализованного модуля авторизации без изменений в коде."},
+        )
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert run.config["pre_analysis"]["selected_execution_agent"] == "Code Review"
+        assert run.config["allow_validation_without_implementation"] is True
+
+        steps = (
+            await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
+
+    async def test_create_run_prefers_review_agent_when_user_forbids_fixes(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Business Architect")
+        await _seed_agent(db_session, "Tech Lead")
+        await _seed_agent(db_session, "Code Review")
+        await _seed_agent(db_session, "Frontend Developer")
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={
+                "user_task": (
+                    "Проведи код-ревью вложенного файла. Пусть этим занимается один код-ревьюер. "
+                    "Остальные агенты не нужны. Нужен только анализ файла и отчет, ничего исправлять не нужно."
+                )
+            },
+        )
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert run.config["pre_analysis"]["selected_execution_agent"] == "Code Review"
+        assert run.config["task_intent"] == "review"
+        assert run.config["allow_validation_without_implementation"] is True
 
     async def test_create_run_includes_available_execution_agents_in_governance_context(
         self,
@@ -507,6 +566,18 @@ class TestResumeRun:
         assert run is not None
         assert run.status == "ready"
 
+    async def test_resume_needs_clarification_queues(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, _ = await _seed_run(db_session, status="needs_clarification")
+        _override_db(db_session)
+
+        resp = await api_client.post(f"/api/v1/runs/{run_id}/resume")
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "queued"
+
+        run = await db_session.get(RunModel, run_id)
+        assert run is not None
+        assert run.status == "ready"
+
     async def test_resume_paused_persists_comment_for_next_step(
         self,
         api_client: AsyncClient,
@@ -548,6 +619,64 @@ class TestResumeRun:
         assert refreshed_next_step.input_data["user_clarifications"] == [
             "Нужно логировать также вход через refresh token"
         ]
+
+
+@pytest.mark.asyncio
+class TestImproveTask:
+
+    async def test_improve_task_returns_llm_result(self, api_client: AsyncClient, db_session: AsyncSession):
+        _override_db(db_session)
+        _override_config_with_examples()
+        provider_service = ProviderService(db_session)
+        provider = await provider_service.create(
+            name="OpenRouter",
+            type="openrouter",
+            api_key="provider-secret",
+            enabled=True,
+            is_default=True,
+        )
+        await provider_service.sync_models(
+            provider.id,
+            [
+                {"model_name": "google/gemini-2.5-flash-lite", "display_name": "Gemini", "enabled": True, "is_default": True},
+            ],
+        )
+
+        from apps.api.dependencies import get_llm_service
+
+        llm = AsyncMock()
+        llm.complete = AsyncMock(
+            return_value=SimpleNamespace(
+                content=(
+                    "## Цель\n"
+                    "- Провести код-ревью только вложенного файла.\n\n"
+                    "## Что не делать\n"
+                    "- Не вносить исправления."
+                )
+            )
+        )
+        app.dependency_overrides[get_llm_service] = lambda: llm
+
+        try:
+            resp = await api_client.post(
+                "/api/v1/runs/improve-task",
+                json={
+                    "task": (
+                        "Проведи код-ревью вложенного файла. Пусть этим занимается один код-ревьюер. "
+                        "Нужен только анализ файла и отчет, ничего исправлять не нужно."
+                    ),
+                    "agent": "Code Review",
+                    "input_file_names": ["benchmark-review-test.tsx"],
+                },
+            )
+        finally:
+            app.dependency_overrides.pop(get_llm_service, None)
+
+        assert resp.status_code == 200
+        assert "Провести код-ревью" in resp.json()["improved_task"]
+        assert llm.complete.await_count == 1
+        assert llm.complete.await_args.kwargs["model"] == "openrouter/google/gemini-2.5-flash-lite"
+        assert llm.complete.await_args.kwargs["api_key"] == "provider-secret"
 
 
 # ── Enhanced artifact model ───────────────────────────

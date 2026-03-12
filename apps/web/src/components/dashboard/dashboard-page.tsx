@@ -16,6 +16,8 @@ export function DashboardPage() {
   const recentRuns = recentRunsQuery.data ?? [];
   const allRuns = allRunsQuery.data ?? [];
   const pendingApprovals = approvalsQuery.data?.length ?? 0;
+  const clarificationRuns = allRuns.filter((run) => run.status === "needs_clarification").length;
+  const awaitingDecisionCount = pendingApprovals + clarificationRuns;
   const isHealthy =
     healthQuery.data?.status === "ok" || healthQuery.data?.status === "healthy";
 
@@ -27,7 +29,7 @@ export function DashboardPage() {
       />
       <SummaryCards
         runs={allRuns}
-        pendingApprovals={pendingApprovals}
+        pendingApprovals={awaitingDecisionCount}
         health={isHealthy}
       />
       <RecentRunsList runs={recentRuns} />

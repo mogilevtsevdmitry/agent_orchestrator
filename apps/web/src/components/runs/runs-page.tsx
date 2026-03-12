@@ -38,7 +38,11 @@ export function RunsPage() {
           <option value="">{t("runs.allStatuses")}</option>
           {RUN_STATUSES.map((s) => (
             <option key={s} value={s} className="capitalize">
-              {s}
+              {(() => {
+                const key = `statuses.${s}`;
+                const translated = t(key);
+                return translated !== key ? translated : s.replace(/_/g, " ");
+              })()}
             </option>
           ))}
         </select>

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bold,
   Code2,
@@ -34,6 +34,7 @@ interface TaskMarkdownEditorProps {
   inputFilesHelp: string;
   emptyPreviewLabel: string;
   draftStatusLabel?: string;
+  headerActions?: ReactNode;
 }
 
 type EditorAction = {
@@ -64,6 +65,7 @@ export function TaskMarkdownEditor({
   inputFilesHelp,
   emptyPreviewLabel,
   draftStatusLabel,
+  headerActions,
 }: TaskMarkdownEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -335,7 +337,10 @@ export function TaskMarkdownEditor({
           </label>
           {helperText && <p className="text-xs text-muted-foreground">{helperText}</p>}
         </div>
-        {draftStatusLabel && <p className="whitespace-nowrap text-xs text-muted-foreground">{draftStatusLabel}</p>}
+        <div className="flex items-center gap-2">
+          {headerActions}
+          {draftStatusLabel && <p className="whitespace-nowrap text-xs text-muted-foreground">{draftStatusLabel}</p>}
+        </div>
       </div>
 
       <div className="overflow-hidden rounded-xl border border-border bg-card">

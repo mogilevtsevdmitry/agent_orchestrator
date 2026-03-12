@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { STATUS_COLORS } from "@/lib/constants";
+import { useTranslation } from "@/lib/i18n";
 
 interface StatusBadgeProps {
   status: string;
@@ -7,7 +8,13 @@ interface StatusBadgeProps {
 }
 
 export function StatusBadge({ status, size = "sm" }: StatusBadgeProps) {
+  const { t } = useTranslation();
   const colors = STATUS_COLORS[status] ?? STATUS_COLORS["cancelled"];
+  const translationKey = `statuses.${status}`;
+  const translated = t(translationKey);
+  const label = translated !== translationKey
+    ? translated
+    : status.replace(/_/g, " ");
 
   return (
     <span
@@ -19,7 +26,7 @@ export function StatusBadge({ status, size = "sm" }: StatusBadgeProps) {
       )}
     >
       <span className={cn("rounded-full flex-shrink-0", colors.dot, size === "sm" ? "h-1.5 w-1.5" : "h-2 w-2")} />
-      {status}
+      {label}
     </span>
   );
 }

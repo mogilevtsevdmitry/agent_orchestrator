@@ -637,6 +637,33 @@ def test_derive_invalid_execution_plan_reason_treats_architecture_step_as_non_im
     assert "без шага реализации" in reason
 
 
+def test_derive_invalid_execution_plan_reason_allows_validation_only_override() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(
+        config={
+            "pre_analysis": {"requested_agent": "Frontend Developer"},
+            "allow_validation_without_implementation": True,
+        }
+    )
+    run.user_task = "Проведи код-ревью и при необходимости предложи исправления."
+
+    reason = executor._derive_invalid_execution_plan_reason(
+        run=run,
+        step_defs=[{"agent_name": "Code Review"}],
+        requested_agent="Frontend Developer",
+    )
+
+    assert reason is None
+
+
+def test_task_requires_implementation_respects_review_intent() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"task_intent": "review"})
+    run.user_task = "Проведи код-ревью уже реализованного модуля без изменений."
+
+    assert executor._task_requires_implementation(run=run, requested_agent="Frontend Developer") is False
+
+
 def test_classify_execution_agent_kind_treats_senior_backend_architect_as_implementation() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
 
@@ -1174,6 +1201,135 @@ def test_should_not_continue_implementation_step_after_file_write() -> None:
     assert should_continue is False
 
 
+def test_has_substantive_step_result_is_false_for_review_context_probe_after_file_read() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    llm_content = json.dumps(
+        {
+            "version": "agent_result_v1",
+            "agent_role": "code-review",
+            "status": "success",
+            "summary": "Начат процесс аудита файла benchmark-review-test.tsx. Выполняется чтение файла для проведения детального анализа.",
+            "result": {
+                "verdict": "need_more_context",
+                "scope": "Анализ файла benchmark-review-test.tsx",
+                "findings": [],
+                "inline_comments": [],
+                "strengths": [],
+                "non_blocking_suggestions": [],
+                "context_gaps": [
+                    "Файл benchmark-review-test.tsx не был прочитан. Необходимо получить содержимое файла для проведения построчного анализа."
+                ],
+                "required_fixes": [],
+                "artifacts": [],
+            },
+            "decision": {
+                "type": "complete_step",
+                "target": {
+                    "agent_key": "code-review",
+                    "agent": "Code Review",
+                    "instruction": "Прочитать файл benchmark-review-test.tsx и приступить к анализу.",
+                    "reason": "Для выполнения аудита необходимо сначала получить доступ к коду.",
+                },
+            },
+            "actions": [
+                {
+                    "type": "system.file.read",
+                    "path": "benchmark-review-test.tsx",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    result = executor._has_substantive_step_result(
+        step_output={
+            "version": "agent_result_v1",
+            "agent_role": "code-review",
+            "status": "success",
+            "summary": "Начат процесс аудита файла benchmark-review-test.tsx. Выполняется чтение файла для проведения детального анализа.",
+            "result": {
+                "verdict": "need_more_context",
+                "scope": "Анализ файла benchmark-review-test.tsx",
+                "findings": [],
+                "inline_comments": [],
+                "strengths": [],
+                "non_blocking_suggestions": [],
+                "context_gaps": [
+                    "Файл benchmark-review-test.tsx не был прочитан. Необходимо получить содержимое файла для проведения построчного анализа."
+                ],
+                "required_fixes": [],
+                "artifacts": [],
+            },
+            "decision": {
+                "type": "complete_step",
+                "target": {
+                    "agent_key": "code-review",
+                    "agent": "Code Review",
+                    "instruction": "Прочитать файл benchmark-review-test.tsx и приступить к анализу.",
+                    "reason": "Для выполнения аудита необходимо сначала получить доступ к коду.",
+                },
+            },
+            "actions": [{"type": "system.file.read", "path": "benchmark-review-test.tsx"}],
+            "action_results": [{"type": "system.file.read", "path": "benchmark-review-test.tsx", "success": True}],
+            "content": llm_content,
+        },
+        llm_content=llm_content,
+        run_task="необходимо провести код ревью вложенного файла и составить отчет в формате markdown",
+    )
+
+    assert result is False
+
+
+def test_should_continue_review_step_after_file_read_context_probe() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "необходимо провести код ревью вложенного файла и составить отчет в формате markdown"
+    step = _make_step(
+        agent_name="Code Review",
+        instruction="Проведи код-ревью вложенного файла и составь отчет в формате markdown",
+        order=1,
+    )
+    step.title = "Code Review"
+    step.input_data = {"phase": "execution", "execution_plan_step": True}
+    llm_content = json.dumps(
+        {
+            "version": "agent_result_v1",
+            "agent_role": "code-review",
+            "status": "success",
+            "summary": "Начат процесс аудита файла benchmark-review-test.tsx. Выполняется чтение файла для проведения детального анализа.",
+            "result": {
+                "verdict": "need_more_context",
+                "findings": [],
+                "inline_comments": [],
+                "strengths": [],
+                "context_gaps": ["Файл ещё не был прочитан."],
+                "required_fixes": [],
+            },
+            "decision": {
+                "type": "complete_step",
+                "target": {
+                    "instruction": "Прочитать файл benchmark-review-test.tsx и приступить к анализу.",
+                },
+            },
+            "actions": [{"type": "system.file.read", "path": "benchmark-review-test.tsx"}],
+        },
+        ensure_ascii=False,
+    )
+
+    should_continue = executor._should_continue_agent_step_turn(
+        run=run,
+        step_model=step,
+        step_output={
+            **json.loads(llm_content),
+            "action_results": [{"type": "system.file.read", "path": "benchmark-review-test.tsx", "success": True}],
+        },
+        llm_content=llm_content,
+        action_results=[{"type": "system.file.read", "path": "benchmark-review-test.tsx", "success": True}],
+    )
+
+    assert should_continue is True
+
+
 def test_architecture_execution_step_does_not_require_implementation_side_effect() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     run = _make_run()
@@ -1428,7 +1584,7 @@ async def test_apply_validation_step_outcome_pauses_on_blocked() -> None:
     )
 
     assert outcome == "paused"
-    assert run.status == RunStatus.PAUSED
+    assert run.status == RunStatus.NEEDS_CLARIFICATION
     assert "Нужны изменённые файлы" in run.blocked_reason
 
 
@@ -1470,6 +1626,17 @@ def test_step_requests_downloadable_artifact_detects_markdown_report_request() -
     assert executor._step_requests_downloadable_artifact(run=run, step_model=step) is True
 
 
+def test_step_requests_downloadable_artifact_ignores_governance_steps() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Проведи код-ревью и создай отчет в формате Markdown"
+    governance_step = _make_step(agent_name="Business Architect", instruction=run.user_task, title="Business Analysis")
+    review_step = _make_step(agent_name="Code Review", instruction=run.user_task, title="Code Review")
+
+    assert executor._step_requests_downloadable_artifact(run=run, step_model=governance_step) is False
+    assert executor._step_requests_downloadable_artifact(run=run, step_model=review_step) is True
+
+
 def test_create_generated_artifact_adds_artifact_model(session: AsyncMock) -> None:
     executor = SequentialExecutor(session, AsyncMock())
     run = _make_run(run_id="run-1")
@@ -1509,6 +1676,9 @@ def test_build_requested_artifact_markdown_renders_detailed_review_report() -> N
         "result": {
             "verdict": "request_changes",
             "scope": "benchmark-review-test.tsx",
+            "pr_summary": "Компонент реализует dashboard для работы с задачами, но содержит критические security и correctness дефекты.",
+            "stack": "React + TypeScript",
+            "metrics": {"blockers": 1, "majors": 1, "files_reviewed": 1},
             "findings": [
                 {
                     "id": "CR-001",
@@ -1521,7 +1691,20 @@ def test_build_requested_artifact_markdown_renders_detailed_review_report() -> N
                     "problem": "Hardcoded API key в клиентском коде.",
                     "why_it_matters": "Секрет попадет в браузер и может быть скомпрометирован.",
                     "proposal": "Перенести секрет на backend и ротировать ключ.",
+                    "code_quote": 'const API_KEY = "secret";',
+                    "example_fix": "const apiBaseUrl = import.meta.env.VITE_API_BASE_URL;",
+                    "merge_blocker_reason": "Любой пользователь сможет извлечь секрет из клиентского бандла.",
+                    "confidence": 0.98,
                     "blocks_merge": True,
+                },
+                {
+                    "id": "CR-014",
+                    "severity": "minor",
+                    "category": "maintainability",
+                    "where": "benchmark-review-test.tsx:301",
+                    "problem": "Часть UI-логики смешана с сетевыми вызовами.",
+                    "why_it_matters": "Это усложняет тестирование и сопровождение.",
+                    "proposal": "Вынести сетевую логику в отдельный hook.",
                 }
             ],
             "inline_comments": [
@@ -1530,12 +1713,16 @@ def test_build_requested_artifact_markdown_renders_detailed_review_report() -> N
                     "line": 62,
                     "title": "Ошибка даты",
                     "comment": "Используйте getDate() вместо getDay().",
+                    "suggestion": "Замените getDay() на getDate(), а month делайте +1.",
                 }
             ],
             "strengths": ["Компоненты разделены по зонам ответственности."],
             "required_fixes": ["Убрать hardcoded API key."],
-            "non_blocking_suggestions": ["Вынести API-логику в отдельный слой."],
+            "non_blocking_suggestions": [{"category": "maintainability", "suggestion": "Вынести API-логику в отдельный слой."}],
+            "deferred_items": ["После исправления blocker можно отдельно улучшить архитектуру data layer."],
+            "risks": ["Есть риск XSS при небезопасном рендеринге пользовательского ввода."],
             "context_gaps": ["Не предоставлен backend-контракт API."],
+            "recommended_resolution": "Сначала убрать секреты и XSS-вектор, затем исправить reliability-проблемы и повторно запустить ревью.",
         },
     }
 
@@ -1549,9 +1736,20 @@ def test_build_requested_artifact_markdown_renders_detailed_review_report() -> N
     assert report is not None
     assert "# Code Review - `benchmark-review-test.tsx`" in report
     assert "## 1. Итоговый вердикт" in report
+    assert "## 2. Краткое резюме PR" in report
+    assert "## 3. Что хорошо" in report
     assert "#### CR-001" in report
-    assert "## 6. Обязательные исправления перед merge" in report
-    assert "## 9. Финальная рекомендация" in report
+    assert "### 🔴 BLOCKERS" in report
+    assert "### 🟠 MAJOR" not in report
+    assert "### 🟡 MINOR" in report
+    assert "### 💡 SUGGESTIONS" in report
+    assert "## 5. Inline-комментарии" in report
+    assert "## 6. Что можно отложить (не блокирует merge)" in report
+    assert "## 7. Риски и пробелы контекста" in report
+    assert "## 8. Рекомендованное решение" in report
+    assert "```ts" in report
+    assert "**maintainability**: Вынести API-логику в отдельный слой." in report
+    assert "{'category'" not in report
 
 
 @pytest.mark.asyncio
@@ -1598,6 +1796,46 @@ async def test_action_platform_artifact_create_upgrades_review_markdown_from_pay
     artifact_content = create_artifact.call_args.kwargs["content"]
     assert "## 1. Итоговый вердикт" in artifact_content
     assert "#### CR-001" in artifact_content
+    assert "## 8. Рекомендованное решение" in artifact_content
+
+
+@pytest.mark.asyncio
+async def test_apply_validation_step_outcome_allows_review_only_terminal_result() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(status=RunStatus.RUNNING, config={"task_intent": "review"})
+    run.user_task = "Проведи только код-ревью вложенного файла и подготовь отчет."
+    step = _make_step(agent_name="Code Review", title="Code Review", instruction=run.user_task, order=2)
+    step.output_data = {
+        "status": "success",
+        "result": {
+            "verdict": "request_changes",
+            "findings": [{"id": "CR-001", "problem": "Hardcoded API key"}],
+        },
+        "decision": {
+            "target": {
+                "agent_key": "developer",
+                "agent": "Frontend Developer",
+            }
+        },
+    }
+    emitter = MagicMock()
+
+    with (
+        patch.object(executor, "_replace_future_linear_steps", new=AsyncMock()) as replace_steps,
+        patch.object(executor, "_find_previous_implementation_agent_name", new=AsyncMock(return_value="developer")) as find_agent,
+    ):
+        outcome = await executor._apply_validation_step_outcome(
+            run=run,
+            step_model=step,
+            agents={"developer": _make_agent()},
+            emitter=emitter,
+        )
+
+    assert outcome is None
+    assert run.status == RunStatus.RUNNING
+    assert replace_steps.await_count == 0
+    assert find_agent.await_count == 0
+    emitter.emit.assert_not_called()
 
 
 @pytest.mark.asyncio

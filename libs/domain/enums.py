@@ -6,6 +6,7 @@ class RunStatus(StrEnum):
     PLANNING = "planning"
     READY = "ready"
     RUNNING = "running"
+    NEEDS_CLARIFICATION = "needs_clarification"
     COMPLETED = "completed"
     FAILED = "failed"
     PAUSED = "paused"

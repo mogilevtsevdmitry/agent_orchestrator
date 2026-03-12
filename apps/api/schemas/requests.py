@@ -66,6 +66,12 @@ class ResumeRunRequest(BaseModel):
     comment: str = ""
 
 
+class ImproveTaskRequest(BaseModel):
+    task: str = Field(min_length=1, description="Raw task text")
+    agent: str | None = Field(None, description="Optional selected agent")
+    input_file_names: list[str] = Field(default_factory=list, description="Attached input file names")
+
+
 # ── Pipeline ────────────────────────────────────────
 
 

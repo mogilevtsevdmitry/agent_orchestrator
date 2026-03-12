@@ -18,7 +18,9 @@ class TestRunStateMachine:
             (RunStatus.RUNNING, RunStatus.COMPLETED),
             (RunStatus.RUNNING, RunStatus.FAILED),
             (RunStatus.RUNNING, RunStatus.PAUSED),
+            (RunStatus.RUNNING, RunStatus.NEEDS_CLARIFICATION),
             (RunStatus.PAUSED, RunStatus.RUNNING),
+            (RunStatus.NEEDS_CLARIFICATION, RunStatus.RUNNING),
             (RunStatus.RUNNING, RunStatus.CANCELLED),
         ]
         for current, target in valid:

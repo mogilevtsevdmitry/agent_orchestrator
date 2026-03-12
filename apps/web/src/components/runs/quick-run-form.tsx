@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, Github } from "lucide-react";
+import { FolderOpen, Github, Sparkles } from "lucide-react";
 import { Link } from "react-router-dom";
-import type { AgentResponse, CreateRunRequest } from "@/lib/api-client";
+import { toast } from "sonner";
+import { api, type AgentResponse, type CreateRunRequest } from "@/lib/api-client";
 import { DirectoryPickerInput } from "@/components/shared/directory-picker-dialog";
 import { TaskMarkdownEditor } from "@/components/runs/task-markdown-editor";
 import { cn } from "@/lib/utils";
@@ -61,6 +62,7 @@ export function QuickRunForm({
   const [branchName, setBranchName] = useState("");
   const [inputFiles, setInputFiles] = useState<File[]>([]);
   const [draftState, setDraftState] = useState<DraftState>("idle");
+  const [isImprovingTask, setIsImprovingTask] = useState(false);
 
   const reposQuery = useGitHubRepositories(
     selectedConnection,
@@ -189,6 +191,30 @@ export function QuickRunForm({
     setDraftState("idle");
   }
 
+  async function handleImproveTask() {
+    if (!task.trim()) {
+      toast.error(t("createRun.taskRequired"));
+      return;
+    }
+    setIsImprovingTask(true);
+    try {
+      const response = await api.improveRunTask({
+        task,
+        agent: selectedAgent || undefined,
+        input_file_names: inputFiles.map((file) => {
+          const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath?.trim();
+          return relativePath || file.name;
+        }),
+      });
+      setTask(response.improved_task);
+      toast.success(t("createRun.taskImproved"));
+    } catch {
+      toast.error(t("createRun.taskImproveFailed"));
+    } finally {
+      setIsImprovingTask(false);
+    }
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     const payload: CreateRunRequest = {
@@ -249,6 +275,17 @@ export function QuickRunForm({
           inputFilesHelp={t("createRun.inputFilesHelp")}
           emptyPreviewLabel={t("createRun.previewPlaceholder")}
           draftStatusLabel={draftStateLabel}
+          headerActions={(
+            <button
+              type="button"
+              onClick={handleImproveTask}
+              disabled={isImprovingTask}
+              className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{isImprovingTask ? t("createRun.improvingTask") : t("createRun.improveTask")}</span>
+            </button>
+          )}
         />
       </div>
 

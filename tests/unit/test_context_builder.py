@@ -97,3 +97,18 @@ def test_report_request_adds_artifact_create_contract_without_tool_grants() -> N
 
     assert any("platform.artifact.create" in message.content for message in messages)
     assert any("downloadable report/file" in message.content for message in messages)
+
+
+def test_review_report_request_adds_rich_review_contract() -> None:
+    agent = _make_agent(name="Code Review", tool_grants=[])
+    step = StepSchema(
+        run_id="run-1",
+        title="Code Review Report",
+        instruction="Проведи код-ревью и подготовь подробный отчет в формате Markdown.",
+    )
+
+    messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
+
+    assert any("long-form report comparable to a senior staff review" in message.content for message in messages)
+    assert any('"pr_summary"' in message.content for message in messages)
+    assert any('"recommended_resolution"' in message.content for message in messages)

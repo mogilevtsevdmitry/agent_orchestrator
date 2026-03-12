@@ -21,6 +21,7 @@ class TestEnums:
     def test_run_status_values(self) -> None:
         assert RunStatus.CREATED == "created"
         assert RunStatus.RUNNING == "running"
+        assert RunStatus.NEEDS_CLARIFICATION == "needs_clarification"
         assert RunStatus.COMPLETED == "completed"
         assert RunStatus.FAILED == "failed"
         assert RunStatus.PAUSED == "paused"

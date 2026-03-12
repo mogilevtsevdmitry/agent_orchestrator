@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { POLLING } from "@/lib/constants";
 
-const ACTIVE_STATUSES = new Set(["running", "planning", "ready", "paused", "created"]);
+const ACTIVE_STATUSES = new Set(["running", "planning", "ready", "paused", "needs_clarification", "created"]);
 
 export function useRunDetail(id: string | undefined) {
   return useQuery({

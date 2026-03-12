@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
 from typing import Any
 
@@ -50,26 +51,34 @@ class LLMService:
         """Call LLM via LiteLLM and return normalized response with usage."""
         model_name = model or self.settings.default_model
         formatted_messages = [{"role": m.role, "content": m.content} for m in messages]
+        max_attempts = 3
 
-        try:
-            response = await litellm.acompletion(
-                model=model_name,
-                messages=formatted_messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                drop_params=True,
-                **kwargs,
-            )
-        except litellm.RateLimitError as e:
-            raise RateLimitError(str(e), provider=model_name) from e
-        except litellm.Timeout as e:
-            raise LLMTimeoutError(str(e), provider=model_name) from e
-        except litellm.AuthenticationError as e:
-            raise AuthError(str(e), provider=model_name) from e
-        except litellm.BadRequestError as e:
-            raise LLMError(str(e), provider=model_name, retryable=False) from e
-        except Exception as e:
-            raise LLMError(str(e), provider=model_name, retryable=False) from e
+        for attempt in range(max_attempts):
+            try:
+                response = await litellm.acompletion(
+                    model=model_name,
+                    messages=formatted_messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    drop_params=True,
+                    **kwargs,
+                )
+                break
+            except litellm.RateLimitError as e:
+                raise RateLimitError(str(e), provider=model_name) from e
+            except litellm.Timeout as e:
+                raise LLMTimeoutError(str(e), provider=model_name) from e
+            except litellm.AuthenticationError as e:
+                raise AuthError(str(e), provider=model_name) from e
+            except litellm.BadRequestError as e:
+                raise LLMError(str(e), provider=model_name, retryable=False) from e
+            except Exception as e:
+                message = str(e)
+                retryable = self._is_retryable_provider_response_error(message)
+                if retryable and attempt < max_attempts - 1:
+                    await asyncio.sleep(0.4 * (attempt + 1))
+                    continue
+                raise LLMError(message, provider=model_name, retryable=retryable) from e
 
         # Extract usage
         usage_data = response.usage  # type: ignore[union-attr]
@@ -97,4 +106,13 @@ class LLMService:
             usage=usage,
             model=model_name,
             finish_reason=finish_reason,
+        )
+
+    def _is_retryable_provider_response_error(self, message: str) -> bool:
+        normalized = (message or "").strip().lower()
+        if not normalized:
+            return False
+        return (
+            "unable to get json response" in normalized
+            or "openrouterexception" in normalized and "original response" in normalized
         )

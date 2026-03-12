@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { useParams } from "react-router-dom";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useQuery } from "@tanstack/react-query";
@@ -34,6 +35,12 @@ export function RunDetailPage() {
     enabled: Boolean(id),
   });
   const runActionMutation = useRunAction();
+  const liveRun = runDetailQuery.data?.run;
+
+  useEffect(() => {
+    if (!id || !liveRun) return;
+    void artifactsQuery.refetch();
+  }, [artifactsQuery.refetch, id, liveRun?.status, liveRun?.updated_at]);
 
   function handleAction(action: string, comment?: string, stepId?: string) {
     if (!id) return;
@@ -70,7 +77,9 @@ export function RunDetailPage() {
     );
   }
 
-  const { run, steps } = runDetailQuery.data;
+  const runData = runDetailQuery.data;
+  const run = runData.run;
+  const steps = runData.steps;
   const artifacts = artifactsQuery.data ?? [];
   const reportArtifacts = artifacts.filter((artifact) => {
     const tags = Array.isArray(artifact.tags) ? artifact.tags : [];

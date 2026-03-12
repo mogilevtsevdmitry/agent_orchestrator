@@ -227,6 +227,16 @@ export interface RetryRunStepRequest {
   step_id: string;
 }
 
+export interface ImproveTaskRequest {
+  task: string;
+  agent?: string;
+  input_file_names?: string[];
+}
+
+export interface ImproveTaskResponse {
+  improved_task: string;
+}
+
 export interface RunInputFileInput {
   name: string;
   content: string;
@@ -810,6 +820,8 @@ export const api = {
 
   createRun: (data: CreateRunRequest) =>
     request<RunResponse>("/api/v1/runs", { method: "POST", body: JSON.stringify(data) }),
+  improveRunTask: (data: ImproveTaskRequest) =>
+    request<ImproveTaskResponse>("/api/v1/runs/improve-task", { method: "POST", body: JSON.stringify(data) }),
   listRuns: (params?: ListRunsParams) =>
     request<RunResponse[]>(`/api/v1/runs${buildQuery(params as Record<string, string | number | undefined>)}`),
   getRun: (id: string) => request<RunDetailResponse>(`/api/v1/runs/${id}`),

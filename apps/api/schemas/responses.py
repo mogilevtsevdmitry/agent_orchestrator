@@ -149,6 +149,10 @@ class UsageResponse(BaseModel):
     steps: list[dict[str, Any]]
 
 
+class ImproveTaskResponse(BaseModel):
+    improved_task: str
+
+
 class PipelineValidationResponse(BaseModel):
     valid: bool
     errors: list[str] = []

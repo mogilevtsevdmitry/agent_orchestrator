@@ -29,6 +29,7 @@ from libs.domain.db.models import (
     RunModel,
 )
 from libs.domain.enums import RunStatus
+from libs.domain.task_intent import allows_validation_without_implementation, classify_task_intent
 from libs.domain.tenancy import TenantContext
 from libs.pipeline.service import PipelineService
 from apps.api.routers.runs import _derive_run_display_title, _merge_task_with_input_files, _normalize_input_files
@@ -213,7 +214,11 @@ async def run_pipeline(
         first_step_id=input_step_id,
     )
     effective_user_task = body.user_task.strip()
+    task_intent = classify_task_intent(body.user_task)
     run_config = dict(body.config or {})
+    run_config.setdefault("task_intent", task_intent)
+    if allows_validation_without_implementation(body.user_task):
+        run_config.setdefault("allow_validation_without_implementation", True)
     run_config["display_title"] = _derive_run_display_title(body.user_task, body.input_files)
     if input_files:
         run_config["input_files"] = input_files
@@ -400,15 +405,16 @@ async def resume_pipeline_run(
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> dict[str, str]:
     run = await _get_pipeline_run_or_404(run_id, db, tenant_context)
-    if run.status != RunStatus.PAUSED:
-        raise HTTPException(status_code=400, detail="Pipeline run is not paused")
+    resumable_statuses = {RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION}
+    if run.status not in resumable_statuses:
+        raise HTTPException(status_code=400, detail="Pipeline run is not waiting to be resumed")
 
     await _queue_run_execution(
         run_id=run.id,
         db=db,
         dispatcher=dispatcher,
-        allowed_from={RunStatus.PAUSED},
-        rollback_to=RunStatus.PAUSED,
+        allowed_from=resumable_statuses,
+        rollback_to=RunStatus.NEEDS_CLARIFICATION if run.status == RunStatus.NEEDS_CLARIFICATION else RunStatus.PAUSED,
     )
     return {"status": "queued"}
 

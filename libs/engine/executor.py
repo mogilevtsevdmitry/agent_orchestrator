@@ -31,6 +31,7 @@ from libs.domain.db.models import (
 )
 from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus, StepType
 from libs.domain.schemas import AgentSchema, StepSchema
+from libs.domain.task_intent import classify_task_intent
 from libs.engine.approval import ApprovalService
 from libs.engine.context_builder import ContextBuilder
 from libs.engine.state_machine import RunStateMachine, StepStateMachine
@@ -125,7 +126,7 @@ class SequentialExecutor:
                 emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
         except ExecutionError as exc:
-            if run.status not in (RunStatus.PAUSED, RunStatus.CANCELLED):
+            if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
                 error_message = str(exc) or "Execution failed"
                 run.status = RunStatus.FAILED
                 run.error = error_message
@@ -136,7 +137,7 @@ class SequentialExecutor:
                     payload={"status": "failed", "error": error_message},
                 )
         except Exception as exc:
-            if run.status not in (RunStatus.PAUSED, RunStatus.CANCELLED):
+            if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
                 error_message = str(exc) or "Execution failed"
                 run.status = RunStatus.FAILED
                 run.error = error_message
@@ -203,7 +204,7 @@ class SequentialExecutor:
 
         while True:
             await self._sync_external_run_state(run)
-            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
+            if run.status in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
                 break
 
             current_steps = await self._get_steps(run.id)
@@ -349,7 +350,7 @@ class SequentialExecutor:
 
         while current_node_id:
             await self._sync_external_run_state(run)
-            if run.status in (RunStatus.PAUSED, RunStatus.CANCELLED):
+            if run.status in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
                 break
 
             if transition_count >= max_transitions:
@@ -980,7 +981,18 @@ class SequentialExecutor:
                 continue
             if any(
                 key in result and result.get(key) not in (None, "", [])
-                for key in ("findings", "inline_comments", "required_fixes", "strengths", "non_blocking_suggestions")
+                for key in (
+                    "findings",
+                    "inline_comments",
+                    "required_fixes",
+                    "strengths",
+                    "non_blocking_suggestions",
+                    "pr_summary",
+                    "good_parts",
+                    "deferred_items",
+                    "risks",
+                    "recommended_resolution",
+                )
             ):
                 return payload
         return None
@@ -996,14 +1008,27 @@ class SequentialExecutor:
         scope = self._pick_report_value(result, "scope", "file", "target") or self._infer_review_scope(run)
         reviewer = str(payload.get("agent_role") or step_model.agent_name or "Code Review Agent").strip()
         summary = self._pick_report_value(payload, "summary") or "Проведено код-ревью. См. замечания ниже."
+        pr_summary = (
+            self._pick_report_value(result, "pr_summary", "overview", "scope_summary")
+            or summary
+        )
         verdict = self._normalize_review_verdict(self._pick_report_value(result, "verdict", "decision") or "request_changes")
 
         findings = [item for item in result.get("findings", []) if isinstance(item, dict)]
         inline_comments = [item for item in result.get("inline_comments", []) if isinstance(item, dict)]
-        strengths = self._normalize_report_list(result.get("strengths"))
+        strengths = self._normalize_report_list(result.get("strengths") or result.get("good_parts"))
         required_fixes = self._normalize_report_list(result.get("required_fixes"))
         non_blocking = self._normalize_report_list(result.get("non_blocking_suggestions"))
+        deferred_items = self._normalize_report_list(result.get("deferred_items"))
         context_gaps = self._normalize_report_list(result.get("context_gaps"))
+        risks = self._normalize_report_list(result.get("risks"))
+        recommended_resolution = self._pick_report_value(
+            result,
+            "recommended_resolution",
+            "recommended_fix_order",
+            "resolution_plan",
+        )
+        stack = self._pick_report_value(result, "stack", "tech_stack")
 
         severity_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for finding in findings:
@@ -1015,10 +1040,19 @@ class SequentialExecutor:
             if count:
                 finding_counts.append(f"{count} {self._severity_count_label(severity, count)}")
 
+        metrics = self._normalize_report_metrics(result.get("metrics"))
+        verdict_heading = self._format_review_verdict(verdict)
+        recommendation_heading = self._format_review_recommendation_heading(verdict)
+
         lines = [
             f"# Code Review - `{scope}`",
             "",
             f"> **Объект:** {scope}",
+        ]
+        if stack:
+            lines.append(f"> **Стек:** {stack}")
+        lines.extend(
+            [
             f"> **Дата ревью:** {datetime.now(UTC).strftime('%d.%m.%Y')}",
             f"> **Ревьюер:** {reviewer}",
             "",
@@ -1026,15 +1060,18 @@ class SequentialExecutor:
             "",
             "## 1. Итоговый вердикт",
             "",
-            f"### {self._format_review_verdict(verdict)}",
+            f"### {verdict_heading}",
             "",
             summary,
-        ]
+            ]
+        )
 
-        if finding_counts:
-            lines.extend(["", "Ключевые цифры: " + ", ".join(finding_counts) + "."])
+        if finding_counts or metrics:
+            key_figures = list(finding_counts)
+            key_figures.extend(metrics)
+            lines.extend(["", "Ключевые цифры: " + ", ".join(key_figures) + "."])
 
-        lines.extend(["", "---", "", "## 2. Краткое резюме", "", summary])
+        lines.extend(["", "---", "", "## 2. Краткое резюме PR", "", pr_summary])
 
         if strengths:
             lines.extend(["", "---", "", "## 3. Что хорошо", ""])
@@ -1042,47 +1079,61 @@ class SequentialExecutor:
 
         lines.extend(["", "---", "", "## 4. Основные замечания", ""])
         if findings:
-            for severity in ("blocker", "major", "minor", "info"):
+            for severity in ("blocker", "major", "minor"):
                 items = severity_groups.get(severity, [])
                 if not items:
                     continue
-                lines.extend([f"### {self._format_review_severity(severity)}", ""])
+                lines.extend([f"### {self._format_review_severity_heading(severity)}", ""])
                 for finding in items:
                     lines.extend(self._render_review_finding_block(finding))
         else:
             lines.append("Существенных замечаний не выявлено.")
 
+        suggestions = [*severity_groups.get("info", []), *self._normalize_report_objects(result.get("suggestions"))]
+        if non_blocking or suggestions:
+            lines.extend(["", "### 💡 SUGGESTIONS", ""])
+            for suggestion in suggestions:
+                if isinstance(suggestion, dict):
+                    lines.extend(self._render_suggestion_block(suggestion))
+                else:
+                    lines.append(f"- {suggestion}")
+            for item in non_blocking:
+                lines.append(f"- {item}")
+
         if inline_comments:
-            lines.extend(["", "---", "", "## 5. Inline comments", ""])
+            lines.extend(["", "---", "", "## 5. Inline-комментарии", ""])
             for comment in inline_comments:
-                path = self._pick_report_value(comment, "path", "file") or scope
-                line = self._pick_report_value(comment, "line", "where") or "n/a"
-                title = self._pick_report_value(comment, "title") or "Комментарий"
-                body = self._pick_report_value(comment, "comment", "body", "problem") or ""
-                lines.append(f"- `{path}:{line}` - **{title}**: {body}".rstrip(": "))
+                lines.extend(self._render_inline_comment_block(comment=comment, default_scope=scope))
 
-        if required_fixes:
-            lines.extend(["", "---", "", "## 6. Обязательные исправления перед merge", ""])
-            lines.extend(f"- {item}" for item in required_fixes)
+        postponed = deferred_items or non_blocking
+        if postponed:
+            lines.extend(["", "---", "", "## 6. Что можно отложить (не блокирует merge)", ""])
+            lines.extend(f"- {item}" for item in postponed)
 
-        if non_blocking:
-            lines.extend(["", "---", "", "## 7. Неблокирующие улучшения", ""])
-            lines.extend(f"- {item}" for item in non_blocking)
-
-        if context_gaps:
-            lines.extend(["", "---", "", "## 8. Пробелы контекста", ""])
-            lines.extend(f"- {item}" for item in context_gaps)
+        risk_items = [*risks, *context_gaps]
+        if risk_items:
+            lines.extend(["", "---", "", "## 7. Риски и пробелы контекста", ""])
+            lines.extend(f"- {item}" for item in risk_items)
 
         lines.extend(
             [
                 "",
                 "---",
                 "",
-                "## 9. Финальная рекомендация",
+                "## 8. Рекомендованное решение",
                 "",
-                self._review_final_recommendation(verdict=verdict, required_fixes=required_fixes),
+                f"### {recommendation_heading}",
+                "",
             ]
         )
+        if required_fixes:
+            lines.extend(["Обязательные действия перед merge:", ""])
+            lines.extend(f"- {item}" for item in required_fixes)
+            lines.append("")
+        if recommended_resolution:
+            lines.append(recommended_resolution)
+            lines.append("")
+        lines.append(self._review_final_recommendation(verdict=verdict, required_fixes=required_fixes))
         return "\n".join(lines).strip() + "\n"
 
     def _render_review_finding_block(self, finding: dict[str, Any]) -> list[str]:
@@ -1097,8 +1148,12 @@ class SequentialExecutor:
         critical = self._format_report_bool(finding.get("critical"))
         important = self._format_report_bool(finding.get("important"))
         blocks_merge = self._format_report_bool(finding.get("blocks_merge"))
+        merge_blocker_reason = self._pick_report_value(finding, "merge_blocker_reason")
+        confidence = self._pick_report_value(finding, "confidence")
+        code_quote = self._pick_report_value(finding, "code_quote", "snippet", "example")
+        example_fix = self._pick_report_value(finding, "example_fix")
 
-        return [
+        lines = [
             f"#### {finding_id}",
             "",
             "| Поле | Значение |",
@@ -1121,6 +1176,15 @@ class SequentialExecutor:
             proposal,
             "",
         ]
+        if merge_blocker_reason:
+            lines.extend(["**Почему блокирует merge:**", merge_blocker_reason, ""])
+        if code_quote:
+            lines.extend(["**Фрагмент кода:**", "```ts", code_quote, "```", ""])
+        if example_fix:
+            lines.extend(["**Пример исправления:**", "```ts", example_fix, "```", ""])
+        if confidence:
+            lines.extend([f"**Confidence:** {confidence}", ""])
+        return lines
 
     def _pick_report_value(self, payload: dict[str, Any], *keys: str) -> str:
         for key in keys:
@@ -1134,7 +1198,17 @@ class SequentialExecutor:
     def _normalize_report_list(self, value: Any) -> list[str]:
         if not isinstance(value, list):
             return []
-        return [str(item).strip() for item in value if str(item).strip()]
+        normalized: list[str] = []
+        for item in value:
+            text = self._stringify_report_item(item)
+            if text:
+                normalized.append(text)
+        return normalized
+
+    def _normalize_report_objects(self, value: Any) -> list[dict[str, Any]]:
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, dict)]
 
     def _normalize_review_severity(self, value: Any) -> str:
         raw = str(value or "").strip().lower()
@@ -1165,6 +1239,15 @@ class SequentialExecutor:
         }
         return labels.get(severity, severity.title())
 
+    def _format_review_severity_heading(self, severity: str) -> str:
+        labels = {
+            "blocker": "🔴 BLOCKERS",
+            "major": "🟠 MAJOR",
+            "minor": "🟡 MINOR",
+            "info": "💡 SUGGESTIONS",
+        }
+        return labels.get(severity, self._format_review_severity(severity))
+
     def _normalize_review_verdict(self, value: str) -> str:
         verdict = str(value or "").strip().lower()
         if verdict in {"approve", "approved", "pass"}:
@@ -1175,11 +1258,101 @@ class SequentialExecutor:
 
     def _format_review_verdict(self, verdict: str) -> str:
         labels = {
-            "approve": "Approve",
-            "blocked": "Blocked",
-            "request_changes": "Request Changes",
+            "approve": "🟢 Approve",
+            "blocked": "🟡 Blocked",
+            "request_changes": "🔴 Request Changes",
         }
         return labels.get(verdict, verdict.replace("_", " ").title())
+
+    def _format_review_recommendation_heading(self, verdict: str) -> str:
+        labels = {
+            "approve": "🟢 Рекомендация: Approve",
+            "blocked": "🟡 Рекомендация: Blocked",
+            "request_changes": "🔴 Рекомендация: Request Changes",
+        }
+        return labels.get(verdict, "🔴 Рекомендация: Request Changes")
+
+    def _normalize_report_metrics(self, value: Any) -> list[str]:
+        if not isinstance(value, dict):
+            return []
+        metrics: list[str] = []
+        for key, raw in value.items():
+            if isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)):
+                metrics.append(f"{self._humanize_metric_name(str(key))}: {raw}")
+            elif isinstance(raw, str) and raw.strip():
+                metrics.append(f"{self._humanize_metric_name(str(key))}: {raw.strip()}")
+        return metrics
+
+    def _humanize_metric_name(self, name: str) -> str:
+        normalized = str(name or "").strip().replace("_", " ")
+        return normalized[:1].upper() + normalized[1:] if normalized else "Metric"
+
+    def _stringify_report_item(self, item: Any) -> str:
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict):
+            category = self._pick_report_value(item, "category", "type", "area")
+            title = self._pick_report_value(item, "title", "name", "label")
+            body = self._pick_report_value(
+                item,
+                "suggestion",
+                "recommendation",
+                "description",
+                "summary",
+                "detail",
+                "text",
+                "comment",
+                "risk",
+                "problem",
+                "value",
+            )
+            if category and body:
+                return f"**{category}**: {body}"
+            if title and body and title.lower() != body.lower():
+                return f"**{title}**: {body}"
+            return body or title
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
+            return str(item)
+        return ""
+
+    def _render_inline_comment_block(self, *, comment: dict[str, Any], default_scope: str) -> list[str]:
+        path = self._pick_report_value(comment, "path", "file") or default_scope
+        line = self._pick_report_value(comment, "line", "where") or "n/a"
+        title = self._pick_report_value(comment, "title") or "Комментарий"
+        body = self._pick_report_value(comment, "comment", "body", "problem") or "Не указано."
+        suggestion = self._pick_report_value(comment, "suggestion", "proposal", "recommendation")
+        lines = [
+            f"### `{path}:{line}` - {title}",
+            "",
+            body,
+            "",
+        ]
+        if suggestion:
+            lines.extend(["Что предлагается:", suggestion, ""])
+        return lines
+
+    def _render_suggestion_block(self, suggestion: dict[str, Any]) -> list[str]:
+        suggestion_id = self._pick_report_value(suggestion, "id")
+        title = self._pick_report_value(suggestion, "title", "name") or "Suggestion"
+        category = self._pick_report_value(suggestion, "category")
+        body = self._pick_report_value(
+            suggestion,
+            "suggestion",
+            "recommendation",
+            "description",
+            "summary",
+            "detail",
+            "comment",
+        )
+        heading = f"#### {suggestion_id} — {title}" if suggestion_id else f"#### {title}"
+        lines = [heading, ""]
+        if category:
+            lines.extend([f"- Категория: {category}", ""])
+        if body:
+            lines.extend([body, ""])
+        return lines
 
     def _review_final_recommendation(self, *, verdict: str, required_fixes: list[str]) -> str:
         if verdict == "approve":
@@ -2723,6 +2896,9 @@ class SequentialExecutor:
         return response
 
     def _step_requests_downloadable_artifact(self, *, run: RunModel, step_model: StepModel) -> bool:
+        if self._normalize_governance_label(step_model.agent_name) in self.GOVERNANCE_AGENT_NAMES:
+            return False
+
         texts = [
             str(step_model.title or "").strip().lower(),
             str(step_model.instruction or "").strip().lower(),
@@ -2753,6 +2929,15 @@ class SequentialExecutor:
         return any(marker in combined for marker in report_markers) and any(
             marker in combined for marker in file_markers
         )
+
+    def _allows_validation_only_terminal_outcome(self, *, run: RunModel) -> bool:
+        config = run.config if isinstance(run.config, dict) else {}
+        if bool(config.get("allow_validation_without_implementation")):
+            return True
+
+        task_text = str(getattr(run, "user_task", "") or "")
+        task_intent = str(config.get("task_intent") or classify_task_intent(task_text)).strip().lower()
+        return task_intent in {"review", "qa"}
 
     def _step_turn_limit(self, *, run: RunModel, agent: AgentSchema, step_model: StepModel) -> int:
         candidates: list[Any] = [
@@ -3062,6 +3247,12 @@ class SequentialExecutor:
                         extracted_markdown = self._extract_markdown_from_text((llm_content or "").strip())
                         if not extracted_markdown:
                             return False
+                if self._is_read_only_context_collection_result(
+                    step_output=step_output,
+                    llm_content=llm_content,
+                    action_types=action_types,
+                ):
+                    return False
 
         meaningful_keys = {
             key
@@ -3078,6 +3269,68 @@ class SequentialExecutor:
         stripped = content.lower()
         task_text = (run_task or "").strip().lower()
         return bool(stripped and stripped != task_text and "<tool_call>" not in stripped)
+
+    def _is_read_only_context_collection_result(
+        self,
+        *,
+        step_output: dict[str, Any],
+        llm_content: str,
+        action_types: set[str],
+    ) -> bool:
+        if not action_types or action_types - {
+            "github.repo.read",
+            "github.pr.read",
+            "system.file.read",
+            "system.network.fetch",
+            "platform.runs.view",
+            "platform.logs.view",
+            "platform.artifacts.view",
+        }:
+            return False
+
+        payload = step_output if isinstance(step_output, dict) else {}
+        if payload.get("version") != "agent_result_v1":
+            parsed = self._parse_json_object((llm_content or "").strip())
+            if not isinstance(parsed, dict):
+                return False
+            payload = parsed
+
+        result = payload.get("result")
+        decision = payload.get("decision")
+        if not isinstance(result, dict) or not isinstance(decision, dict):
+            return False
+
+        verdict = self._normalize_review_verdict(result.get("verdict"))
+        status = str(payload.get("status", "")).strip().lower()
+        decision_type = str(decision.get("type", "")).strip().lower()
+        if verdict != "blocked" and status not in {"blocked", "needs_retry"}:
+            return False
+        if decision_type not in {"complete_step", "blocked", "needs_retry"}:
+            return False
+
+        if any(result.get(key) for key in ("findings", "inline_comments", "required_fixes", "strengths")):
+            return False
+
+        context_gaps = result.get("context_gaps")
+        open_questions = result.get("open_questions")
+        has_missing_context = (
+            isinstance(context_gaps, list) and any(str(item).strip() for item in context_gaps)
+        ) or (
+            isinstance(open_questions, list) and any(str(item).strip() for item in open_questions)
+        )
+        if not has_missing_context:
+            return False
+
+        target = decision.get("target")
+        followup_instruction = str(target.get("instruction", "")).strip() if isinstance(target, dict) else ""
+        if followup_instruction and any(
+            marker in followup_instruction.lower()
+            for marker in ("прочит", "read", "inspect", "analy", "получ", "fetch")
+        ):
+            return True
+
+        summary = str(payload.get("summary", "")).strip().lower()
+        return any(marker in summary for marker in ("начат", "collect", "getting", "reading", "выполняется чтение"))
 
     def _is_pull_request_review_step(self, *texts: str) -> bool:
         combined = "\n".join(text for text in texts if isinstance(text, str)).lower()
@@ -3495,7 +3748,7 @@ class SequentialExecutor:
             agents=agents,
             emitter=emitter,
         )
-        return "paused" if run.status == RunStatus.PAUSED else None
+        return "paused" if run.status in {RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION} else None
 
     async def _apply_execution_step_outcome(
         self,
@@ -3593,14 +3846,17 @@ class SequentialExecutor:
 
         if outcome == "blocked":
             blocking_reason = self._derive_validation_blocked_reason(envelope)
-            run.status = RunStatus.PAUSED
+            run.status = RunStatus.NEEDS_CLARIFICATION
             run.blocked_reason = blocking_reason[:2000]
             emitter.emit(
                 EventType.RUN_STATUS_CHANGED,
                 run_id=run.id,
-                payload={"status": "paused", "blocked_reason": run.blocked_reason},
+                payload={"status": RunStatus.NEEDS_CLARIFICATION.value, "blocked_reason": run.blocked_reason},
             )
             return "paused"
+
+        if self._allows_validation_only_terminal_outcome(run=run):
+            return None
 
         target = {}
         decision = envelope.get("decision") if isinstance(envelope.get("decision"), dict) else {}
@@ -3790,12 +4046,12 @@ class SequentialExecutor:
             current_order=step_model.order,
             step_defs=follow_up_steps,
         )
-        run.status = RunStatus.PAUSED
+        run.status = RunStatus.NEEDS_CLARIFICATION
         run.blocked_reason = blocking_reason[:2000]
         emitter.emit(
             EventType.RUN_STATUS_CHANGED,
             run_id=run.id,
-            payload={"status": "paused", "blocked_reason": run.blocked_reason},
+            payload={"status": RunStatus.NEEDS_CLARIFICATION.value, "blocked_reason": run.blocked_reason},
         )
 
     def _build_governance_followup_steps(
@@ -4045,10 +4301,7 @@ class SequentialExecutor:
         kinds = [self._classify_planned_step_kind(step_def) for step_def in step_defs]
         implementation_indices = [index for index, kind in enumerate(kinds) if kind == "implementation"]
         first_implementation_index = implementation_indices[0] if implementation_indices else None
-        requires_implementation = self._task_requires_implementation(
-            task_text=str(getattr(run, "user_task", "") or ""),
-            requested_agent=requested_agent,
-        )
+        requires_implementation = self._task_requires_implementation(run=run, requested_agent=requested_agent)
 
         if requires_implementation and first_implementation_index is None:
             selected_agents = ", ".join(
@@ -4101,11 +4354,18 @@ class SequentialExecutor:
 
         return agent_kind
 
-    def _task_requires_implementation(self, *, task_text: str, requested_agent: str) -> bool:
-        if self._classify_execution_agent_kind(requested_agent) == "implementation":
+    def _task_requires_implementation(self, *, run: RunModel, requested_agent: str) -> bool:
+        config = run.config if isinstance(run.config, dict) else {}
+        if bool(config.get("allow_validation_without_implementation")):
+            return False
+
+        task_text = str(getattr(run, "user_task", "") or "")
+        task_intent = str(config.get("task_intent") or classify_task_intent(task_text)).strip().lower()
+        if task_intent in {"review", "qa"}:
+            return False
+        if task_intent == "mixed":
             return True
 
-        normalized_task = (task_text or "").strip().lower()
         implementation_markers = (
             "реализ",
             "внедр",
@@ -4117,7 +4377,10 @@ class SequentialExecutor:
             "create",
             "добав",
         )
-        return any(marker in normalized_task for marker in implementation_markers)
+        if any(marker in task_text.strip().lower() for marker in implementation_markers):
+            return True
+
+        return self._classify_execution_agent_kind(requested_agent) == "implementation"
 
     def _classify_execution_agent_kind(self, agent_name: str) -> str:
         normalized = self._normalize_governance_label(agent_name)
@@ -4977,7 +5240,7 @@ class SequentialExecutor:
             status = str(payload.get("status", "")).lower()
             if status in {"failed"}:
                 return "error"
-            if status in {"paused", "cancelled"}:
+            if status in {"paused", "needs_clarification", "cancelled"}:
                 return "warn"
         if event_type in (EventType.BUDGET_WARNING, EventType.RATE_LIMIT_DETECTED):
             return "warn"
@@ -4990,7 +5253,7 @@ class SequentialExecutor:
             blocked_reason = payload.get("blocked_reason")
             if status == "failed" and isinstance(error, str) and error.strip():
                 return f"Run status changed: {status} ({error.strip()})"
-            if status == "paused" and isinstance(blocked_reason, str) and blocked_reason.strip():
+            if status in {"paused", "needs_clarification"} and isinstance(blocked_reason, str) and blocked_reason.strip():
                 return f"Run status changed: {status} ({blocked_reason.strip()})"
             return f"Run status changed: {status}"
         if event_type == EventType.STEP_STARTED:

@@ -17,12 +17,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from apps.api.dependencies import get_db, get_run_dispatcher, get_tenant_context
-from apps.api.schemas.requests import CreateRunRequest
+from apps.api.dependencies import get_db, get_llm_service, get_run_dispatcher, get_tenant_context
+from apps.api.schemas.requests import CreateRunRequest, ImproveTaskRequest
 from apps.api.schemas.responses import (
     ArtifactContentResponse,
     ArtifactResponse,
     EventResponse,
+    ImproveTaskResponse,
     LogEventResponse,
     RunDetailResponse,
     RunResponse,
@@ -41,9 +42,13 @@ from libs.domain.db.models import (
     WorkspaceModel,
 )
 from libs.domain.enums import RunStatus, StepStatus
+from libs.domain.task_intent import allows_validation_without_implementation, classify_task_intent
 from libs.domain.tenancy import TenantContext
 from libs.github.service import GitHubConnectionService
+from libs.providers.service import ProviderService
 from libs.registry.service import AgentRegistryService
+from libs.runtime.llm_models import LLMMessage
+from libs.runtime.llm_service import LLMService
 
 router = APIRouter(prefix="/api/v1/runs", tags=["runs"])
 
@@ -114,6 +119,7 @@ async def create_run(
     agents_map = {a.name: a for a in agents}
 
     requested_agent = body.agent.strip() if body.agent else None
+    task_intent = classify_task_intent(body.user_task)
 
     # Pick target execution agent
     if requested_agent:
@@ -121,7 +127,7 @@ async def create_run(
             raise HTTPException(status_code=400, detail=f"Agent '{requested_agent}' not found")
         agent_name = requested_agent
     elif agents:
-        agent_name = _select_default_execution_agent(agents)
+        agent_name = _select_default_execution_agent(agents, task_intent=task_intent)
     else:
         raise HTTPException(status_code=400, detail="No enabled agents available in database")
 
@@ -158,13 +164,18 @@ async def create_run(
     )
     execution_context.update(_build_available_agents_context(agents))
 
+    run_config = dict(body.config or {})
+    run_config.setdefault("task_intent", task_intent)
+    if allows_validation_without_implementation(body.user_task):
+        run_config.setdefault("allow_validation_without_implementation", True)
+
     run = RunModel(
         id=run_id,
         user_task=effective_user_task,
         idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
         config={
-            **(body.config or {}),
+            **run_config,
             "display_title": _derive_run_display_title(body.user_task, body.input_files),
             "pre_analysis": {
                 "enabled": execution_mode != "direct",
@@ -224,6 +235,188 @@ async def create_run(
     return _run_response(run)
 
 
+@router.post("/improve-task", response_model=ImproveTaskResponse)
+async def improve_task(
+    body: ImproveTaskRequest,
+    db: AsyncSession = Depends(get_db),
+    llm: LLMService = Depends(get_llm_service),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> ImproveTaskResponse:
+    raw_task = body.task.strip()
+    if not raw_task:
+        raise HTTPException(status_code=400, detail="Task is required")
+
+    selected_agent = (body.agent or "").strip()
+    file_names = [name.strip() for name in body.input_file_names if isinstance(name, str) and name.strip()]
+    attachments_line = "\n".join(f"- {name}" for name in file_names[:20]) or "- нет"
+    agent_line = selected_agent or "автовыбор"
+
+    system_prompt = (
+        "Ты улучшаешь постановку задачи для Agent Orchestrator. "
+        "Нужно переписать исходный текст в максимально однозначную, краткую и операционную форму для агента. "
+        "Строго сохраняй намерение пользователя и все ограничения. "
+        "Никогда не добавляй реализацию, исправления, кодогенерацию или дополнительные шаги, если пользователь их не просил. "
+        "Если пользователь явно пишет, что нужны только review/test/analysis и ничего исправлять не нужно, "
+        "это должно быть явно зафиксировано в итоговой задаче. "
+        "Верни только markdown без пояснений вне результата."
+    )
+    user_prompt = (
+        "Переформулируй задачу для запуска агента.\n\n"
+        f"Выбранный агент: {agent_line}\n"
+        "Входные файлы:\n"
+        f"{attachments_line}\n\n"
+        "Сохрани все ограничения пользователя. "
+        "Сделай результат в формате:\n"
+        "## Цель\n"
+        "- ...\n"
+        "## Область анализа\n"
+        "- ...\n"
+        "## Ограничения\n"
+        "- ...\n"
+        "## Ожидаемый результат\n"
+        "- ...\n"
+        "## Что не делать\n"
+        "- ...\n\n"
+        "Если какой-то раздел пуст, всё равно заполни его короткой явной формулировкой.\n\n"
+        "Исходная задача:\n"
+        f"{raw_task}"
+    )
+
+    try:
+        improve_model, improve_kwargs = await _resolve_task_improvement_model(
+            db=db,
+            workspace_id=tenant_context.tenant_id if tenant_context else None,
+        )
+        response = await llm.complete(
+            messages=[
+                LLMMessage(role="system", content=system_prompt),
+                LLMMessage(role="user", content=user_prompt),
+            ],
+            model=improve_model,
+            temperature=0.1,
+            max_tokens=900,
+            **improve_kwargs,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to improve task: {exc}") from exc
+
+    improved_task = str(response.content or "").strip().strip("`").strip()
+    if not improved_task:
+        raise HTTPException(status_code=502, detail="Failed to improve task: empty model response")
+    return ImproveTaskResponse(improved_task=improved_task)
+
+
+async def _resolve_task_improvement_model(
+    *,
+    db: AsyncSession,
+    workspace_id: str | None,
+) -> tuple[str, dict[str, str]]:
+    provider_service = ProviderService(db)
+    provider = await _resolve_task_improvement_provider(
+        db=db,
+        provider_service=provider_service,
+        workspace_id=workspace_id,
+    )
+    if provider is not None:
+        models = await provider_service.list_models(provider.id)
+        enabled_models = [model for model in models if model.enabled]
+        selected_model = next((model for model in enabled_models if model.is_default), None)
+        if selected_model is None and enabled_models:
+            selected_model = enabled_models[0]
+        if selected_model is None and models:
+            selected_model = models[0]
+
+        model_name = _normalize_provider_model_name(
+            provider_type=str(provider.type or "").strip(),
+            model_name=selected_model.model_name if selected_model else get_settings().default_model,
+        )
+        kwargs: dict[str, str] = {}
+        api_key = ProviderService._resolve_provider_api_key(provider)
+        if api_key:
+            kwargs["api_key"] = api_key
+        if provider.base_url:
+            kwargs["api_base"] = provider.base_url
+        return model_name, kwargs
+
+    return _normalize_litellm_model_name(get_settings().default_model), {}
+
+
+async def _resolve_task_improvement_provider(
+    *,
+    db: AsyncSession,
+    provider_service: ProviderService,
+    workspace_id: str | None,
+):
+    if workspace_id:
+        workspace = await db.get(WorkspaceModel, workspace_id)
+        if workspace and workspace.default_provider_id:
+            provider = await provider_service.get(workspace.default_provider_id)
+            if provider and provider.enabled:
+                return provider
+
+    providers = await provider_service.list_all(enabled_only=True)
+    if not providers:
+        return None
+
+    return next((provider for provider in providers if provider.is_default), None) or providers[0]
+
+
+def _normalize_litellm_model_name(model_name: str) -> str:
+    normalized = str(model_name or "").strip()
+    if not normalized:
+        return "gpt-4o-mini"
+
+    known_prefixes = (
+        "openai/",
+        "anthropic/",
+        "openrouter/",
+        "ollama/",
+        "gemini/",
+        "bedrock/",
+        "azure/",
+        "vertex_ai/",
+        "huggingface/",
+        "mistral/",
+        "groq/",
+        "cohere/",
+        "deepseek/",
+    )
+    if normalized.startswith(known_prefixes):
+        return normalized
+    if ":free" in normalized or normalized.count("/") >= 1:
+        return f"openrouter/{normalized}"
+    return normalized
+
+
+def _normalize_provider_model_name(*, provider_type: str, model_name: str) -> str:
+    normalized = str(model_name or "").strip()
+    if not normalized:
+        normalized = "gpt-4o-mini"
+
+    known_prefixes = (
+        "openai/",
+        "anthropic/",
+        "openrouter/",
+        "ollama/",
+        "gemini/",
+        "bedrock/",
+        "azure/",
+        "vertex_ai/",
+        "huggingface/",
+        "mistral/",
+        "groq/",
+        "cohere/",
+        "deepseek/",
+    )
+    if normalized.startswith(known_prefixes):
+        return normalized
+    if provider_type == "openrouter":
+        return f"openrouter/{normalized}"
+    if provider_type == "ollama":
+        return f"ollama/{normalized}"
+    return normalized
+
+
 def _normalize_agent_name(value: str) -> str:
     return " ".join(value.strip().lower().split())
 
@@ -235,7 +428,27 @@ def _is_non_execution_agent(name: str) -> bool:
     return _normalize_agent_name(name) in PRE_ANALYSIS_AGENT_NAMES
 
 
-def _select_default_execution_agent(agents: list) -> str:
+def _classify_agent_execution_kind(agent_name: str) -> str:
+    normalized = _normalize_agent_name(agent_name)
+    if any(marker in normalized for marker in ("review", "reviewer")):
+        return "review"
+    if any(marker in normalized for marker in ("qa", "test", "tester")):
+        return "qa"
+    if any(marker in normalized for marker in ("developer", "engineer", "implement", "frontend", "backend", "fullstack")):
+        return "implementation"
+    return "general"
+
+
+def _select_default_execution_agent(agents: list, *, task_intent: str = "general") -> str:
+    if task_intent == "review":
+        for agent in agents:
+            if not _is_non_execution_agent(agent.name) and _classify_agent_execution_kind(agent.name) == "review":
+                return agent.name
+    if task_intent == "qa":
+        for agent in agents:
+            if not _is_non_execution_agent(agent.name) and _classify_agent_execution_kind(agent.name) == "qa":
+                return agent.name
+
     preferred_markers = ("developer", "engineer", "implement", "frontend", "backend", "fullstack")
     fallback_penalties = ("review", "qa", "test")
 
@@ -756,8 +969,9 @@ async def resume_run(
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> dict:
     run = await _get_run_or_404(run_id, db, tenant_context)
-    if run.status != RunStatus.PAUSED:
-        raise HTTPException(status_code=400, detail="Run is not paused")
+    resumable_statuses = {RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION}
+    if run.status not in resumable_statuses:
+        raise HTTPException(status_code=400, detail="Run is not waiting to be resumed")
 
     comment = comment.strip()
     config = run.config if isinstance(run.config, dict) else {}
@@ -796,8 +1010,8 @@ async def resume_run(
         run_id=run_id,
         db=db,
         dispatcher=dispatcher,
-        allowed_from={RunStatus.PAUSED},
-        rollback_to=RunStatus.PAUSED,
+        allowed_from=resumable_statuses,
+        rollback_to=RunStatus.NEEDS_CLARIFICATION if run.status == RunStatus.NEEDS_CLARIFICATION else RunStatus.PAUSED,
     )
 
     return {"status": "queued"}

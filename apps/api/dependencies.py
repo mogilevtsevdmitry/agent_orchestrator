@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from libs.domain.config import Settings, get_settings
 from libs.domain.db.base import get_session_factory
 from libs.domain.tenancy import TenantContext
+from libs.runtime.llm_service import LLMService
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -23,6 +24,10 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 def get_config() -> Settings:
     return get_settings()
+
+
+def get_llm_service() -> LLMService:
+    return LLMService(get_settings())
 
 
 def get_run_dispatcher() -> Callable[[str], None]:

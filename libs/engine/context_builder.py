@@ -177,6 +177,9 @@ class ContextBuilder:
         execution_phase_contract = ContextBuilder._build_execution_phase_contract(step)
         if execution_phase_contract:
             contract += "\n" + execution_phase_contract
+        review_report_contract = ContextBuilder._build_review_report_contract(agent, step)
+        if review_report_contract:
+            contract += "\n" + review_report_contract
         return contract
 
     @staticmethod
@@ -240,6 +243,61 @@ class ContextBuilder:
             "If `Execution context.project_context.source_type` is `local_path`, prefer local project actions over GitHub repository actions. "
             "Do not finish the step after read-only inspection."
         )
+
+    @staticmethod
+    def _build_review_report_contract(agent: AgentSchema, step: StepSchema) -> str:
+        if not ContextBuilder._is_review_agent(agent=agent, step=step):
+            return ""
+
+        contract = (
+            "This is a review/validation step. Return a substantive `agent_result_v1` payload, not a shallow checklist. "
+            "Your `result` should be rich enough to render a long-form report comparable to a senior staff review. "
+            "Include, when available: `verdict`, `scope`, `pr_summary`, `strengths`, `findings`, `inline_comments`, "
+            "`required_fixes`, `non_blocking_suggestions`, `deferred_items`, `risks`, `context_gaps`, and `recommended_resolution`. "
+            "For every important finding include concrete location, why it matters, and a precise remediation. "
+            "When possible, add `code_quote`, `line_start`, `line_end`, `example_fix`, `merge_blocker_reason`, and `confidence`. "
+            "Do not collapse structured items into short generic bullets like 'improve security' or 'refactor code'. "
+            "Preferred JSON shape:\n"
+            "{"
+            '"version":"agent_result_v1",'
+            f'"agent_role":"{agent.name or agent.role or "code-review"}",'
+            '"status":"success",'
+            '"summary":"2-4 sentence executive summary",'
+            '"result":{'
+            '"verdict":"approve|request_changes|blocked",'
+            '"scope":"path/to/file.tsx",'
+            '"pr_summary":"what the code does and overall state",'
+            '"strengths":["..."],'
+            '"findings":[{"id":"CR-001","severity":"blocker|major|minor|info","category":"security","where":"file.tsx:57","line_start":57,"line_end":57,"problem":"...","why_it_matters":"...","proposal":"...","code_quote":"...","example_fix":"...","blocks_merge":true,"merge_blocker_reason":"...","confidence":0.92}],'
+            '"inline_comments":[{"path":"file.tsx","line":57,"title":"...","comment":"...","suggestion":"..."}],'
+            '"required_fixes":["..."],'
+            '"non_blocking_suggestions":[{"category":"maintainability","suggestion":"..."}],'
+            '"deferred_items":["..."],'
+            '"risks":["..."],'
+            '"context_gaps":["..."],'
+            '"recommended_resolution":"ordered remediation plan"'
+            "},"
+            '"actions":[]'
+            "}"
+        )
+        if ContextBuilder._step_requests_downloadable_artifact(step):
+            contract += (
+                "\nBecause the user requested a downloadable report, make the structured review payload complete enough "
+                "for the platform to build a detailed markdown report with sections for summary, strengths, blockers, "
+                "major/minor findings, inline comments, deferred items, risks, and final recommendation."
+            )
+        return contract
+
+    @staticmethod
+    def _is_review_agent(*, agent: AgentSchema, step: StepSchema) -> bool:
+        labels = [
+            " ".join((agent.name or "").strip().lower().split()),
+            " ".join((agent.role or "").strip().lower().split()),
+            str(step.title or "").strip().lower(),
+            str(step.instruction or "").strip().lower(),
+        ]
+        review_markers = ("review", "code review", "код-ревью", "ревью", "qa", "test")
+        return any(marker in label for label in labels for marker in review_markers if label)
 
     @staticmethod
     def _is_governance_agent(agent: AgentSchema) -> bool:
