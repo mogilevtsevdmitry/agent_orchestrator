@@ -211,6 +211,7 @@ export interface HealthResponse {
 export interface CreateRunRequest {
   user_task: string;
   agent?: string;
+  execution_mode?: "auto" | "direct";
   workspace_id?: string;
   idempotency_key?: string;
   input_files?: RunInputFileInput[];
@@ -230,6 +231,7 @@ export interface RunInputFileInput {
   name: string;
   content: string;
   mime_type?: string;
+  relative_path?: string;
 }
 
 export interface RunProjectSourceInput {
@@ -304,6 +306,7 @@ export interface UpdatePipelineRequest {
 export interface RunPipelineRequest {
   user_task: string;
   idempotency_key?: string;
+  input_files?: RunInputFileInput[];
   config?: Record<string, unknown>;
 }
 

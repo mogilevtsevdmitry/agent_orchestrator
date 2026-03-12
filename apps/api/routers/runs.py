@@ -8,7 +8,7 @@ import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -125,16 +125,18 @@ async def create_run(
     else:
         raise HTTPException(status_code=400, detail="No enabled agents available in database")
 
-    required_pre_analysis = _required_pre_analysis_agents(agent_name)
-    missing_pre_analysis = [name for name in required_pre_analysis if name not in agents_map]
-    if missing_pre_analysis:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Missing required pre-analysis agents: "
-                + ", ".join(missing_pre_analysis)
-            ),
-        )
+    execution_mode = _resolve_execution_mode(body=body, requested_agent=requested_agent)
+    required_pre_analysis = _required_pre_analysis_agents(agent_name) if execution_mode != "direct" else []
+    if execution_mode != "direct":
+        missing_pre_analysis = [name for name in required_pre_analysis if name not in agents_map]
+        if missing_pre_analysis:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Missing required pre-analysis agents: "
+                    + ", ".join(missing_pre_analysis)
+                ),
+            )
 
     if body.idempotency_key:
         stmt = select(RunModel).where(RunModel.idempotency_key == body.idempotency_key)
@@ -165,7 +167,7 @@ async def create_run(
             **(body.config or {}),
             "display_title": _derive_run_display_title(body.user_task, body.input_files),
             "pre_analysis": {
-                "enabled": True,
+                "enabled": execution_mode != "direct",
                 "required_agents": list(required_pre_analysis),
                 "selected_execution_agent": agent_name,
                 "requested_agent": requested_agent,
@@ -180,6 +182,7 @@ async def create_run(
         user_task=effective_user_task,
         target_agent=agent_name,
         execution_context=execution_context,
+        execution_mode=execution_mode,
     )
     for order, planned_step in enumerate(planned_steps):
         step = StepModel(
@@ -274,12 +277,37 @@ def _required_pre_analysis_agents(target_agent: str) -> list[str]:
     return required
 
 
+def _resolve_execution_mode(*, body: CreateRunRequest, requested_agent: str | None) -> str:
+    mode = str(body.execution_mode or "auto").strip().lower()
+    if mode != "direct":
+        return "auto"
+    if not requested_agent:
+        raise HTTPException(status_code=400, detail="Direct execution requires an explicitly selected agent")
+    return "direct"
+
+
 def _build_run_steps(
     *,
     user_task: str,
     target_agent: str,
     execution_context: dict[str, object] | None = None,
+    execution_mode: str = "auto",
 ) -> list[dict[str, object]]:
+    if execution_mode == "direct":
+        return [
+            {
+                "agent_name": target_agent,
+                "title": "Direct Execution",
+                "instruction": user_task,
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": user_task,
+                    "direct_execution": True,
+                    **(execution_context or {}),
+                },
+            }
+        ]
+
     steps: list[dict[str, object]] = []
     required_pre_analysis = _required_pre_analysis_agents(target_agent)
     base_context = execution_context or {}
@@ -333,17 +361,29 @@ def _pre_analysis_instruction(agent_name: str, user_task: str) -> str:
 
 
 def _derive_run_display_title(task_text: str, input_files: list | None = None) -> str:
-    candidates: list[str] = []
-    if task_text.strip():
-        candidates.append(task_text)
-    if input_files:
-        for item in input_files:
-            content = getattr(item, "content", "")
-            if isinstance(content, str) and content.strip():
-                candidates.append(content)
-                break
+    task_candidate = (task_text or "").strip()
+    if task_candidate:
+        normalized = re.sub(r"```[\s\S]*?```", " ", task_candidate)
+        normalized = re.sub(r"<[^>]+>", " ", normalized)
+        normalized = re.sub(r"`([^`]+)`", r"\1", normalized)
+        normalized = re.sub(r"[*_>#-]+", " ", normalized)
+        normalized = re.sub(r"\s+", " ", normalized).strip(" .:-")
+        if normalized:
+            return (normalized[:96].rstrip() + "…") if len(normalized) > 96 else normalized
 
-    for candidate in candidates:
+    file_names: list[str] = []
+    if input_files:
+        for item in input_files[:3]:
+            relative_path = getattr(item, "relative_path", None)
+            name = relative_path or getattr(item, "name", "")
+            if isinstance(name, str) and name.strip():
+                file_names.append(name.strip())
+
+    if file_names:
+        if len(file_names) == 1:
+            candidate = f"Файл: {file_names[0]}"
+        else:
+            candidate = f"Файлы ({len(input_files or [])}): {', '.join(file_names)}"
         normalized = re.sub(r"```[\s\S]*?```", " ", candidate)
         normalized = re.sub(r"<[^>]+>", " ", normalized)
         normalized = re.sub(r"`([^`]+)`", r"\1", normalized)
@@ -429,13 +469,16 @@ def _normalize_input_files(
 ) -> list[dict[str, object]]:
     files: list[dict[str, object]] = []
     for item in body.input_files:
-        filename = Path(item.name).name.strip()
-        if not filename:
+        normalized_relative_path = _normalize_input_relative_path(
+            raw_path=item.relative_path or item.name,
+            fallback_name=item.name,
+        )
+        if not normalized_relative_path:
             continue
         persisted = _persist_run_input_file(
             run_id=run_id,
             step_id=first_step_id,
-            filename=filename,
+            relative_path=normalized_relative_path,
             content=item.content,
         )
         db.add(
@@ -452,7 +495,8 @@ def _normalize_input_files(
         )
         files.append(
             {
-                "name": filename,
+                "name": normalized_relative_path.name,
+                "relative_path": normalized_relative_path.as_posix(),
                 "mime_type": item.mime_type or "text/plain",
                 "content": item.content,
                 "artifact_path": persisted,
@@ -466,7 +510,7 @@ def _merge_task_with_input_files(task_text: str, input_files: list[dict[str, obj
     if task_text:
         sections.append(task_text)
     for file_meta in input_files:
-        name = str(file_meta.get("name", "")).strip()
+        name = str(file_meta.get("relative_path") or file_meta.get("name") or "").strip()
         content = str(file_meta.get("content", "")).strip()
         if not content:
             continue
@@ -478,18 +522,37 @@ def _persist_run_input_file(
     *,
     run_id: str,
     step_id: str,
-    filename: str,
+    relative_path: PurePosixPath,
     content: str,
 ) -> str:
     settings = get_settings()
     base_dir = settings.artifacts_dir.resolve()
-    relative = Path("runs") / run_id / "inputs" / filename
+    relative = Path("runs") / run_id / "inputs" / Path(*relative_path.parts)
     target = (base_dir / relative).resolve()
     if target != base_dir and base_dir not in target.parents:
-        raise HTTPException(status_code=400, detail=f"Invalid input filename '{filename}'")
+        raise HTTPException(status_code=400, detail=f"Invalid input path '{relative_path.as_posix()}'")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return str(relative)
+
+
+def _normalize_input_relative_path(*, raw_path: str, fallback_name: str) -> PurePosixPath | None:
+    candidate = str(raw_path or "").replace("\\", "/").strip().strip("/")
+    if not candidate:
+        candidate = Path(fallback_name).name.strip()
+    if not candidate:
+        return None
+
+    parts = [part for part in PurePosixPath(candidate).parts if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts):
+        raise HTTPException(status_code=400, detail=f"Invalid input relative path '{raw_path or fallback_name}'")
+
+    filename = parts[-1].strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Input file name is required")
+    if len(filename) > 255:
+        raise HTTPException(status_code=400, detail=f"Input file name is too long: '{filename[:64]}'")
+    return PurePosixPath(*parts)
 
 
 async def _prepare_project_source(
@@ -1094,6 +1157,15 @@ async def _resolve_artifact_content(
     artifact: ArtifactModel,
     db: AsyncSession,
 ) -> str | None:
+    file_path = _resolve_artifact_path(artifact.path)
+    if file_path:
+        try:
+            return file_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return file_path.read_bytes().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+
     result = await db.execute(
         select(StepModel).where(
             StepModel.id == artifact.step_id,
@@ -1114,15 +1186,7 @@ async def _resolve_artifact_content(
             except Exception:
                 return str(output_data)
 
-    file_path = _resolve_artifact_path(artifact.path)
-    if not file_path:
-        return None
-    try:
-        return file_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return file_path.read_bytes().decode("utf-8", errors="replace")
-    except OSError:
-        return None
+    return None
 
 
 def _resolve_artifact_path(path: str) -> Path | None:

@@ -441,7 +441,11 @@ class SequentialExecutor:
                 order=order,
                 status=StepStatus.PENDING,
                 step_type=self._node_type_to_step_type(node_type),
-                input_data={"node_id": current_node_id, "node_type": node_type},
+                input_data={
+                    "node_id": current_node_id,
+                    "node_type": node_type,
+                    **self._build_run_execution_context(run),
+                },
             )
             order += 1
             self.session.add(step_model)
@@ -856,6 +860,12 @@ class SequentialExecutor:
             raise
 
         step_model.status = StepStatus.COMPLETED
+        self._ensure_requested_artifact(
+            run=run,
+            step_model=step_model,
+            step_output=final_step_output,
+            final_content=final_content,
+        )
         step_model.output_data = final_step_output  # type: ignore[assignment]
         step_model.output_summary = self._derive_output_summary(final_step_output, final_content)
         step_model.completed_at = datetime.now(UTC)
@@ -869,6 +879,384 @@ class SequentialExecutor:
             emitter=emitter,
         )
         return final_content
+
+    def _ensure_requested_artifact(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        step_output: dict[str, Any],
+        final_content: str,
+    ) -> None:
+        if not self._step_requests_downloadable_artifact(run=run, step_model=step_model):
+            return
+        if self._step_output_has_created_artifact(step_output):
+            return
+
+        markdown_content = self._build_requested_artifact_markdown(
+            run=run,
+            step_model=step_model,
+            step_output=step_output,
+            final_content=final_content,
+        )
+        if not markdown_content:
+            raise ExecutionError(
+                "Пользователь запросил скачиваемый отчёт, но агент не создал артефакт и не вернул содержимое отчёта."
+            )
+
+        result = self._create_generated_artifact(
+            run=run,
+            step_model=step_model,
+            filename=self._default_requested_artifact_filename(step_model=step_model),
+            content=markdown_content,
+            mime_type="text/markdown",
+            metadata={"kind": "generated_report", "auto_generated": True},
+            tags=["generated", "report"],
+        )
+        action_results = step_output.get("action_results")
+        normalized_results = [item for item in action_results if isinstance(item, dict)] if isinstance(action_results, list) else []
+        normalized_results.append({"type": "platform.artifact.create", "auto_generated": True, **result})
+        step_output["action_results"] = normalized_results
+
+    def _step_output_has_created_artifact(self, step_output: dict[str, Any]) -> bool:
+        action_results = step_output.get("action_results")
+        if not isinstance(action_results, list):
+            return False
+        return any(
+            isinstance(item, dict) and str(item.get("type", "")).strip() == "platform.artifact.create"
+            for item in action_results
+        )
+
+    def _extract_requested_artifact_content(self, *, step_output: dict[str, Any], final_content: str) -> str | None:
+        for key in ("report_md", "markdown", "content"):
+            value = step_output.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        extracted = self._extract_markdown_from_text((final_content or "").strip())
+        if extracted:
+            return extracted.strip()
+        return None
+
+    def _build_requested_artifact_markdown(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        step_output: dict[str, Any],
+        final_content: str,
+        fallback_markdown: str | None = None,
+    ) -> str | None:
+        review_payload = self._extract_structured_review_payload(
+            step_output=step_output,
+            final_content=final_content,
+        )
+        if review_payload is not None:
+            return self._render_structured_review_report(
+                run=run,
+                step_model=step_model,
+                payload=review_payload,
+            )
+
+        if isinstance(fallback_markdown, str) and fallback_markdown.strip():
+            return fallback_markdown.strip()
+        return self._extract_requested_artifact_content(step_output=step_output, final_content=final_content)
+
+    def _extract_structured_review_payload(
+        self,
+        *,
+        step_output: dict[str, Any],
+        final_content: str,
+    ) -> dict[str, Any] | None:
+        candidates: list[dict[str, Any]] = []
+        if isinstance(step_output, dict) and step_output:
+            candidates.append(step_output)
+        parsed = self._parse_json_object((final_content or "").strip())
+        if isinstance(parsed, dict):
+            candidates.append(parsed)
+
+        for payload in candidates:
+            result = payload.get("result")
+            if not isinstance(result, dict):
+                continue
+            if any(
+                key in result and result.get(key) not in (None, "", [])
+                for key in ("findings", "inline_comments", "required_fixes", "strengths", "non_blocking_suggestions")
+            ):
+                return payload
+        return None
+
+    def _render_structured_review_report(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        payload: dict[str, Any],
+    ) -> str:
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+        scope = self._pick_report_value(result, "scope", "file", "target") or self._infer_review_scope(run)
+        reviewer = str(payload.get("agent_role") or step_model.agent_name or "Code Review Agent").strip()
+        summary = self._pick_report_value(payload, "summary") or "Проведено код-ревью. См. замечания ниже."
+        verdict = self._normalize_review_verdict(self._pick_report_value(result, "verdict", "decision") or "request_changes")
+
+        findings = [item for item in result.get("findings", []) if isinstance(item, dict)]
+        inline_comments = [item for item in result.get("inline_comments", []) if isinstance(item, dict)]
+        strengths = self._normalize_report_list(result.get("strengths"))
+        required_fixes = self._normalize_report_list(result.get("required_fixes"))
+        non_blocking = self._normalize_report_list(result.get("non_blocking_suggestions"))
+        context_gaps = self._normalize_report_list(result.get("context_gaps"))
+
+        severity_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for finding in findings:
+            severity_groups[self._normalize_review_severity(finding.get("severity"))].append(finding)
+
+        finding_counts: list[str] = []
+        for severity in ("blocker", "major", "minor", "info"):
+            count = len(severity_groups.get(severity, []))
+            if count:
+                finding_counts.append(f"{count} {self._severity_count_label(severity, count)}")
+
+        lines = [
+            f"# Code Review - `{scope}`",
+            "",
+            f"> **Объект:** {scope}",
+            f"> **Дата ревью:** {datetime.now(UTC).strftime('%d.%m.%Y')}",
+            f"> **Ревьюер:** {reviewer}",
+            "",
+            "---",
+            "",
+            "## 1. Итоговый вердикт",
+            "",
+            f"### {self._format_review_verdict(verdict)}",
+            "",
+            summary,
+        ]
+
+        if finding_counts:
+            lines.extend(["", "Ключевые цифры: " + ", ".join(finding_counts) + "."])
+
+        lines.extend(["", "---", "", "## 2. Краткое резюме", "", summary])
+
+        if strengths:
+            lines.extend(["", "---", "", "## 3. Что хорошо", ""])
+            lines.extend(f"- {item}" for item in strengths)
+
+        lines.extend(["", "---", "", "## 4. Основные замечания", ""])
+        if findings:
+            for severity in ("blocker", "major", "minor", "info"):
+                items = severity_groups.get(severity, [])
+                if not items:
+                    continue
+                lines.extend([f"### {self._format_review_severity(severity)}", ""])
+                for finding in items:
+                    lines.extend(self._render_review_finding_block(finding))
+        else:
+            lines.append("Существенных замечаний не выявлено.")
+
+        if inline_comments:
+            lines.extend(["", "---", "", "## 5. Inline comments", ""])
+            for comment in inline_comments:
+                path = self._pick_report_value(comment, "path", "file") or scope
+                line = self._pick_report_value(comment, "line", "where") or "n/a"
+                title = self._pick_report_value(comment, "title") or "Комментарий"
+                body = self._pick_report_value(comment, "comment", "body", "problem") or ""
+                lines.append(f"- `{path}:{line}` - **{title}**: {body}".rstrip(": "))
+
+        if required_fixes:
+            lines.extend(["", "---", "", "## 6. Обязательные исправления перед merge", ""])
+            lines.extend(f"- {item}" for item in required_fixes)
+
+        if non_blocking:
+            lines.extend(["", "---", "", "## 7. Неблокирующие улучшения", ""])
+            lines.extend(f"- {item}" for item in non_blocking)
+
+        if context_gaps:
+            lines.extend(["", "---", "", "## 8. Пробелы контекста", ""])
+            lines.extend(f"- {item}" for item in context_gaps)
+
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                "## 9. Финальная рекомендация",
+                "",
+                self._review_final_recommendation(verdict=verdict, required_fixes=required_fixes),
+            ]
+        )
+        return "\n".join(lines).strip() + "\n"
+
+    def _render_review_finding_block(self, finding: dict[str, Any]) -> list[str]:
+        finding_id = self._pick_report_value(finding, "id") or "Finding"
+        severity = self._normalize_review_severity(finding.get("severity"))
+        mandatory = self._pick_report_value(finding, "mandatory", "required") or "must_fix"
+        category = self._pick_report_value(finding, "category") or "general"
+        location = self._pick_report_value(finding, "where", "location", "path") or "n/a"
+        problem = self._pick_report_value(finding, "problem", "title") or "Не указано."
+        impact = self._pick_report_value(finding, "why_it_matters", "impact", "risk") or "Не указано."
+        proposal = self._pick_report_value(finding, "proposal", "recommendation", "fix") or "Не указано."
+        critical = self._format_report_bool(finding.get("critical"))
+        important = self._format_report_bool(finding.get("important"))
+        blocks_merge = self._format_report_bool(finding.get("blocks_merge"))
+
+        return [
+            f"#### {finding_id}",
+            "",
+            "| Поле | Значение |",
+            "|------|----------|",
+            f"| **Severity** | {self._format_review_severity(severity)} |",
+            f"| **Обязательность** | {mandatory} |",
+            f"| **Критично** | {critical} |",
+            f"| **Важно** | {important} |",
+            f"| **Категория** | {category} |",
+            f"| **Где** | `{location}` |",
+            f"| **Блокирует merge** | {blocks_merge} |",
+            "",
+            "**Проблема:**",
+            problem,
+            "",
+            "**Почему это важно:**",
+            impact,
+            "",
+            "**Что предлагается:**",
+            proposal,
+            "",
+        ]
+
+    def _pick_report_value(self, payload: dict[str, Any], *keys: str) -> str:
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return str(value)
+        return ""
+
+    def _normalize_report_list(self, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        return [str(item).strip() for item in value if str(item).strip()]
+
+    def _normalize_review_severity(self, value: Any) -> str:
+        raw = str(value or "").strip().lower()
+        if raw in {"blocker", "critical"}:
+            return "blocker"
+        if raw in {"major", "high"}:
+            return "major"
+        if raw in {"minor", "medium", "low"}:
+            return "minor"
+        return "info"
+
+    def _severity_count_label(self, severity: str, count: int) -> str:
+        labels = {
+            "blocker": ("blocker", "blockers"),
+            "major": ("major", "major"),
+            "minor": ("minor", "minor"),
+            "info": ("info", "info"),
+        }
+        singular, plural = labels.get(severity, ("issue", "issues"))
+        return singular if count == 1 else plural
+
+    def _format_review_severity(self, severity: str) -> str:
+        labels = {
+            "blocker": "Blocker",
+            "major": "Major",
+            "minor": "Minor",
+            "info": "Info",
+        }
+        return labels.get(severity, severity.title())
+
+    def _normalize_review_verdict(self, value: str) -> str:
+        verdict = str(value or "").strip().lower()
+        if verdict in {"approve", "approved", "pass"}:
+            return "approve"
+        if verdict in {"blocked", "need_more_context"}:
+            return "blocked"
+        return "request_changes"
+
+    def _format_review_verdict(self, verdict: str) -> str:
+        labels = {
+            "approve": "Approve",
+            "blocked": "Blocked",
+            "request_changes": "Request Changes",
+        }
+        return labels.get(verdict, verdict.replace("_", " ").title())
+
+    def _review_final_recommendation(self, *, verdict: str, required_fixes: list[str]) -> str:
+        if verdict == "approve":
+            return "Изменения можно принимать. Критичных замечаний не осталось."
+        if verdict == "blocked":
+            return "Для завершения ревью недостаточно контекста. Сначала нужно закрыть пробелы в данных и затем повторить проверку."
+        if required_fixes:
+            return "Перед merge необходимо закрыть обязательные замечания из раздела выше и затем повторно запустить ревью."
+        return "Изменения пока не готовы к merge. Требуется доработка и повторная проверка."
+
+    def _format_report_bool(self, value: Any) -> str:
+        if isinstance(value, bool):
+            return "да" if value else "нет"
+        return "нет"
+
+    def _infer_review_scope(self, run: RunModel) -> str:
+        if isinstance(run.config, dict):
+            input_files = run.config.get("input_files")
+            if isinstance(input_files, list) and input_files:
+                first = input_files[0]
+                if isinstance(first, dict):
+                    path = first.get("relative_path") or first.get("name")
+                    if isinstance(path, str) and path.strip():
+                        return path.strip()
+        return "review-target"
+
+    def _default_requested_artifact_filename(self, *, step_model: StepModel) -> str:
+        base = str(step_model.title or step_model.agent_name or "report").strip().lower()
+        normalized = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+        return f"{normalized or 'report'}.md"
+
+    def _normalize_artifact_filename(self, raw_filename: str) -> str:
+        filename = Path(str(raw_filename or "").strip()).name.strip()
+        if not filename:
+            raise ExecutionError("Artifact filename is required")
+        if filename in {".", ".."} or len(filename) > 120:
+            raise ExecutionError("Artifact filename is invalid")
+        return filename
+
+    def _create_generated_artifact(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        filename: str,
+        content: str,
+        mime_type: str,
+        metadata: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        path, persisted = self._persist_named_artifact_file(
+            run_id=run.id,
+            step_id=step_model.id,
+            filename=filename,
+            content=content,
+        )
+        artifact_id = _uuid()
+        self.session.add(
+            ArtifactModel(
+                id=artifact_id,
+                step_id=step_model.id,
+                run_id=run.id,
+                path=path,
+                mime_type=mime_type,
+                size_bytes=len(content.encode("utf-8")),
+                metadata_json={"persisted_to_disk": persisted, **(metadata or {})},
+                tags=tags or [],
+            )
+        )
+        return {
+            "success": True,
+            "artifact_id": artifact_id,
+            "path": path,
+            "mime_type": mime_type,
+            "size_bytes": len(content.encode("utf-8")),
+            "persisted_to_disk": persisted,
+        }
 
     async def _execute_declared_actions(
         self,
@@ -1158,6 +1546,7 @@ class SequentialExecutor:
             "platform.runs.view": "platform.runs.view",
             "platform.logs.view": "platform.logs.view",
             "platform.artifacts.view": "platform.artifacts.view",
+            "platform.artifact.create": "platform.artifact.create",
             "platform.approvals.handle": "platform.approvals.handle",
             "system.shell.run": "system.shell.run",
             "system.network.fetch": "system.network.fetch",
@@ -1165,6 +1554,8 @@ class SequentialExecutor:
         return aliases.get(normalized, normalized)
 
     def _ensure_action_permission(self, agent: AgentSchema, action_type: str) -> None:
+        if action_type == "platform.artifact.create":
+            return
         grants = set(agent.tool_grants or [])
         required_any = {
             "system.file.read": [{"system.file_read", "system.read"}],
@@ -1234,6 +1625,13 @@ class SequentialExecutor:
             return await self._action_platform_logs_view(run=run, action=action)
         if action_type == "platform.artifacts.view":
             return await self._action_platform_artifacts_view(run=run, action=action)
+        if action_type == "platform.artifact.create":
+            return await self._action_platform_artifact_create(
+                run=run,
+                step_model=step_model,
+                action=action,
+                llm_content=llm_content,
+            )
         if action_type == "platform.approvals.handle":
             return await self._action_platform_approvals_handle(action=action)
 
@@ -1869,6 +2267,45 @@ class SequentialExecutor:
             ],
         }
 
+    async def _action_platform_artifact_create(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        action: dict[str, Any],
+        llm_content: str,
+    ) -> dict[str, Any]:
+        raw_filename = str(action.get("filename") or action.get("path") or "").strip()
+        filename = self._normalize_artifact_filename(
+            raw_filename or self._default_requested_artifact_filename(step_model=step_model)
+        )
+        content = action.get("content")
+        if not isinstance(content, str) or not content.strip():
+            content = action.get("markdown")
+        if not isinstance(content, str) or not content.strip():
+            raise ExecutionError("Action 'platform.artifact.create' requires non-empty string field 'content'")
+
+        mime_type = str(action.get("mime_type") or "").strip()
+        if not mime_type:
+            mime_type = "text/markdown" if filename.lower().endswith(".md") else "text/plain"
+        if mime_type == "text/markdown" and self._step_requests_downloadable_artifact(run=run, step_model=step_model):
+            content = self._build_requested_artifact_markdown(
+                run=run,
+                step_model=step_model,
+                step_output=self._extract_agent_output_payload(llm_content),
+                final_content=llm_content,
+                fallback_markdown=content,
+            ) or content
+        return self._create_generated_artifact(
+            run=run,
+            step_model=step_model,
+            filename=filename,
+            content=content,
+            mime_type=mime_type,
+            metadata={"kind": "generated_report"},
+            tags=["generated", "report"],
+        )
+
     async def _action_platform_approvals_handle(self, *, action: dict[str, Any]) -> dict[str, Any]:
         approval_id = str(action.get("approval_id", "")).strip()
         if not approval_id:
@@ -2285,6 +2722,38 @@ class SequentialExecutor:
 
         return response
 
+    def _step_requests_downloadable_artifact(self, *, run: RunModel, step_model: StepModel) -> bool:
+        texts = [
+            str(step_model.title or "").strip().lower(),
+            str(step_model.instruction or "").strip().lower(),
+            str(getattr(run, "user_task", "") or "").strip().lower(),
+        ]
+        combined = "\n".join(text for text in texts if text)
+        if not combined:
+            return False
+
+        report_markers = (
+            "отчет",
+            "отчёт",
+            "report",
+            "review report",
+            "findings report",
+        )
+        file_markers = (
+            "markdown",
+            "md",
+            "файл",
+            "artifact",
+            "артефакт",
+            "скачать",
+            "download",
+            "отдельным файлом",
+            "в формате markdown",
+        )
+        return any(marker in combined for marker in report_markers) and any(
+            marker in combined for marker in file_markers
+        )
+
     def _step_turn_limit(self, *, run: RunModel, agent: AgentSchema, step_model: StepModel) -> int:
         candidates: list[Any] = [
             (run.config or {}).get("step_max_turns") if isinstance(run.config, dict) else None,
@@ -2342,6 +2811,11 @@ class SequentialExecutor:
             guidance_parts.append(
                 "This is a Pull Request task. Return final README markdown in `readme_md` "
                 "or return action `github.pr.create` with non-empty `readme_content`."
+            )
+        elif self._step_requests_downloadable_artifact(run=run, step_model=step_model):
+            guidance_parts.append(
+                "The user explicitly requested a downloadable report file. "
+                "Create it via `platform.artifact.create`; plain prose in the final answer is not sufficient."
             )
         elif self._is_pull_request_review_step(step_model.instruction, run.user_task):
             guidance_parts.append(

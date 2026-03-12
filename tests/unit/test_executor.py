@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1438,12 +1439,165 @@ def test_ensure_action_permission_supports_alias_grants() -> None:
     executor._ensure_action_permission(agent, "system.file.read")
 
 
+def test_ensure_action_permission_allows_platform_artifact_create_without_grant() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    agent = _make_agent(tool_grants=[])
+
+    executor._ensure_action_permission(agent, "platform.artifact.create")
+
+
 def test_ensure_action_permission_raises_when_missing_grant() -> None:
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
     agent = _make_agent(tool_grants=["system.read"])
 
     with pytest.raises(ExecutionError):
         executor._ensure_action_permission(agent, "github.repo.read")
+
+
+def test_default_requested_artifact_filename_uses_step_title() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    step = _make_step(title="Code Review Report")
+
+    assert executor._default_requested_artifact_filename(step_model=step) == "code-review-report.md"
+
+
+def test_step_requests_downloadable_artifact_detects_markdown_report_request() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run()
+    run.user_task = "Проведи код-ревью и создай отчет в формате Markdown"
+    step = _make_step(instruction=run.user_task)
+
+    assert executor._step_requests_downloadable_artifact(run=run, step_model=step) is True
+
+
+def test_create_generated_artifact_adds_artifact_model(session: AsyncMock) -> None:
+    executor = SequentialExecutor(session, AsyncMock())
+    run = _make_run(run_id="run-1")
+    step = _make_step(step_id="step-1", run_id="run-1", title="Review Report")
+
+    with patch.object(
+        executor,
+        "_persist_named_artifact_file",
+        return_value=("runs/run-1/steps/step-1/review-report.md", True),
+    ):
+        result = executor._create_generated_artifact(
+            run=run,
+            step_model=step,
+            filename="review-report.md",
+            content="# Review\n",
+            mime_type="text/markdown",
+            metadata={"kind": "generated_report"},
+            tags=["generated", "report"],
+        )
+
+    assert result["path"].endswith("review-report.md")
+    assert session.add.call_count >= 1
+
+
+def test_build_requested_artifact_markdown_renders_detailed_review_report() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(
+        run_id="run-1",
+        config={"input_files": [{"name": "benchmark-review-test.tsx", "relative_path": "benchmark-review-test.tsx"}]},
+    )
+    run.user_task = "Проведи код-ревью и составь отчет в формате Markdown"
+    step = _make_step(agent_name="Code Review", instruction=run.user_task, title="Code Review")
+    payload = {
+        "version": "agent_result_v1",
+        "agent_role": "elite_code_review_agent",
+        "summary": "Найдены критические проблемы безопасности и корректности.",
+        "result": {
+            "verdict": "request_changes",
+            "scope": "benchmark-review-test.tsx",
+            "findings": [
+                {
+                    "id": "CR-001",
+                    "severity": "blocker",
+                    "mandatory": "must_fix",
+                    "critical": True,
+                    "important": True,
+                    "category": "security",
+                    "where": "benchmark-review-test.tsx:57",
+                    "problem": "Hardcoded API key в клиентском коде.",
+                    "why_it_matters": "Секрет попадет в браузер и может быть скомпрометирован.",
+                    "proposal": "Перенести секрет на backend и ротировать ключ.",
+                    "blocks_merge": True,
+                }
+            ],
+            "inline_comments": [
+                {
+                    "path": "benchmark-review-test.tsx",
+                    "line": 62,
+                    "title": "Ошибка даты",
+                    "comment": "Используйте getDate() вместо getDay().",
+                }
+            ],
+            "strengths": ["Компоненты разделены по зонам ответственности."],
+            "required_fixes": ["Убрать hardcoded API key."],
+            "non_blocking_suggestions": ["Вынести API-логику в отдельный слой."],
+            "context_gaps": ["Не предоставлен backend-контракт API."],
+        },
+    }
+
+    report = executor._build_requested_artifact_markdown(
+        run=run,
+        step_model=step,
+        step_output=payload,
+        final_content=json.dumps(payload, ensure_ascii=False),
+    )
+
+    assert report is not None
+    assert "# Code Review - `benchmark-review-test.tsx`" in report
+    assert "## 1. Итоговый вердикт" in report
+    assert "#### CR-001" in report
+    assert "## 6. Обязательные исправления перед merge" in report
+    assert "## 9. Финальная рекомендация" in report
+
+
+@pytest.mark.asyncio
+async def test_action_platform_artifact_create_upgrades_review_markdown_from_payload(session: AsyncMock) -> None:
+    executor = SequentialExecutor(session, AsyncMock())
+    run = _make_run(run_id="run-1")
+    run.user_task = "Проведи код-ревью и создай отчет в формате Markdown"
+    step = _make_step(step_id="step-1", run_id="run-1", agent_name="Code Review", instruction=run.user_task, title="Code Review")
+    payload = {
+        "version": "agent_result_v1",
+        "agent_role": "elite_code_review_agent",
+        "summary": "Найдены критические замечания.",
+        "result": {
+            "verdict": "request_changes",
+            "scope": "benchmark-review-test.tsx",
+            "findings": [
+                {
+                    "id": "CR-001",
+                    "severity": "blocker",
+                    "mandatory": "must_fix",
+                    "critical": True,
+                    "important": True,
+                    "category": "security",
+                    "where": "benchmark-review-test.tsx:57",
+                    "problem": "Hardcoded API key в клиентском коде.",
+                    "why_it_matters": "Секрет будет доступен в браузере.",
+                    "proposal": "Убрать ключ из frontend.",
+                    "blocks_merge": True,
+                }
+            ],
+            "required_fixes": ["Убрать hardcoded API key."],
+        },
+    }
+
+    with patch.object(executor, "_create_generated_artifact", return_value={"success": True, "path": "runs/run-1/steps/step-1/review-report.md"}) as create_artifact:
+        await executor._action_platform_artifact_create(
+            run=run,
+            step_model=step,
+            action={"filename": "review-report.md", "content": "# short report", "mime_type": "text/markdown"},
+            llm_content=json.dumps(payload, ensure_ascii=False),
+        )
+
+    assert create_artifact.call_count == 1
+    artifact_content = create_artifact.call_args.kwargs["content"]
+    assert "## 1. Итоговый вердикт" in artifact_content
+    assert "#### CR-001" in artifact_content
 
 
 @pytest.mark.asyncio

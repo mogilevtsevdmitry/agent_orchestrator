@@ -31,6 +31,7 @@ from libs.domain.db.models import (
 from libs.domain.enums import RunStatus
 from libs.domain.tenancy import TenantContext
 from libs.pipeline.service import PipelineService
+from apps.api.routers.runs import _derive_run_display_title, _merge_task_with_input_files, _normalize_input_files
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["pipelines"])
 templates_router = APIRouter(prefix="/api/v1/pipeline-templates", tags=["pipeline-templates"])
@@ -38,9 +39,11 @@ pipeline_runs_router = APIRouter(prefix="/api/v1/pipeline-runs", tags=["pipeline
 
 
 def _run_response(run: RunModel) -> RunResponse:
+    config = run.config if isinstance(run.config, dict) else {}
     return RunResponse(
         id=run.id,
         user_task=run.user_task,
+        display_title=str(config.get("display_title", "")).strip() or None,
         idempotency_key=getattr(run, "idempotency_key", None),
         status=run.status,
         config=run.config,
@@ -201,13 +204,28 @@ async def run_pipeline(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    run_id = str(uuid.uuid4())
+    input_step_id = str(uuid.uuid4())
+    input_files = _normalize_input_files(
+        body,
+        db=db,
+        run_id=run_id,
+        first_step_id=input_step_id,
+    )
+    effective_user_task = body.user_task.strip()
+    run_config = dict(body.config or {})
+    run_config["display_title"] = _derive_run_display_title(body.user_task, body.input_files)
+    if input_files:
+        run_config["input_files"] = input_files
+        effective_user_task = _merge_task_with_input_files(effective_user_task, input_files)
+
     run = RunModel(
-        id=str(uuid.uuid4()),
-        user_task=body.user_task,
+        id=run_id,
+        user_task=effective_user_task,
         idempotency_key=body.idempotency_key,
         status=RunStatus.CREATED,
         pipeline=graph_payload,
-        config=body.config or {},
+        config=run_config,
         workspace_id=tenant_context.tenant_id if tenant_context else definition.workspace_id,
         pipeline_id=definition.id,
     )

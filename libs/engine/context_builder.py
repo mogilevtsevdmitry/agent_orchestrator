@@ -144,6 +144,10 @@ class ContextBuilder:
             available_actions.append(
                 '- `{"type":"platform.artifacts.view","run_id":"<run-id>","limit":50}`'
             )
+        if ContextBuilder._step_requests_downloadable_artifact(step):
+            available_actions.append(
+                '- `{"type":"platform.artifact.create","filename":"review-report.md","content":"# Review report\\n\\n...","mime_type":"text/markdown"}`'
+            )
         if "platform.approvals.handle" in grants:
             available_actions.append(
                 '- `{"type":"platform.approvals.handle","approval_id":"<id>","decision":"approve|reject","comment":"..."}`'
@@ -164,10 +168,48 @@ class ContextBuilder:
             + "\n".join(available_actions)
             + "\nDo not claim external action success in plain text without a matching action."
         )
+        if ContextBuilder._step_requests_downloadable_artifact(step):
+            contract += (
+                "\nThe user explicitly requested a downloadable report/file. "
+                "Do not return only prose in the final answer. "
+                "You must create the file via `platform.artifact.create` with a meaningful filename."
+            )
         execution_phase_contract = ContextBuilder._build_execution_phase_contract(step)
         if execution_phase_contract:
             contract += "\n" + execution_phase_contract
         return contract
+
+    @staticmethod
+    def _step_requests_downloadable_artifact(step: StepSchema) -> bool:
+        texts = [
+            str(step.title or "").strip().lower(),
+            str(step.instruction or "").strip().lower(),
+        ]
+        combined = "\n".join(text for text in texts if text)
+        if not combined:
+            return False
+
+        report_markers = (
+            "отчет",
+            "отчёт",
+            "report",
+            "review report",
+            "findings report",
+        )
+        file_markers = (
+            "markdown",
+            "md",
+            "файл",
+            "artifact",
+            "артефакт",
+            "скачать",
+            "download",
+            "отдельным файлом",
+            "в формате markdown",
+        )
+        return any(marker in combined for marker in report_markers) and any(
+            marker in combined for marker in file_markers
+        )
 
     @staticmethod
     def _build_execution_phase_contract(step: StepSchema) -> str:

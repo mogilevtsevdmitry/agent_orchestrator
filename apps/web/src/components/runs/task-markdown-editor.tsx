@@ -67,23 +67,31 @@ export function TaskMarkdownEditor({
 }: TaskMarkdownEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const undoStackRef = useRef<EditorSnapshot[]>([]);
   const redoStackRef = useRef<EditorSnapshot[]>([]);
   const [viewMode, setViewMode] = useState<ViewMode>("edit");
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
 
+  function getFileRelativePath(file: File) {
+    const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+    return relativePath && relativePath.trim() ? relativePath.trim() : file.name;
+  }
+
   function mergeFiles(nextFiles: File[]) {
     const merged = new Map<string, File>();
     for (const file of [...inputFiles, ...nextFiles]) {
-      merged.set(`${file.name}:${file.size}:${file.lastModified}`, file);
+      const relativePath = getFileRelativePath(file);
+      merged.set(`${relativePath}:${file.size}:${file.lastModified}`, file);
     }
     onInputFilesChange(Array.from(merged.values()));
   }
 
   function removeFile(target: File) {
+    const targetKey = `${getFileRelativePath(target)}:${target.size}:${target.lastModified}`;
     onInputFilesChange(
       inputFiles.filter(
-        (file) => `${file.name}:${file.size}:${file.lastModified}` !== `${target.name}:${target.size}:${target.lastModified}`,
+        (file) => `${getFileRelativePath(file)}:${file.size}:${file.lastModified}` !== targetKey,
       ),
     );
   }
@@ -460,6 +468,20 @@ export function TaskMarkdownEditor({
                   }
                 }}
               />
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                onChange={(event) => {
+                  const files = Array.from(event.target.files ?? []);
+                  if (files.length > 0) {
+                    mergeFiles(files);
+                    event.target.value = "";
+                  }
+                }}
+              />
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -468,19 +490,28 @@ export function TaskMarkdownEditor({
                 <FileUp className="h-4 w-4" />
                 <span>Добавить файлы</span>
               </button>
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <FileUp className="h-4 w-4" />
+                <span>Добавить папку</span>
+              </button>
             </div>
           </div>
 
           {inputFiles.length > 0 ? (
             <div className="flex flex-wrap gap-2">
               {inputFiles.map((file) => {
-                const key = `${file.name}:${file.size}:${file.lastModified}`;
+                const relativePath = getFileRelativePath(file);
+                const key = `${relativePath}:${file.size}:${file.lastModified}`;
                 return (
                   <span
                     key={key}
                     className="inline-flex items-center gap-2 rounded-full border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground"
                   >
-                    <span>{file.name}</span>
+                    <span>{relativePath}</span>
                     <button
                       type="button"
                       onClick={() => removeFile(file)}
@@ -495,7 +526,7 @@ export function TaskMarkdownEditor({
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-border px-3 py-3 text-sm text-muted-foreground">
-              Перетащите файлы в редактор или добавьте их кнопкой выше.
+              Перетащите файлы в редактор или выберите файлы/папку кнопками выше.
             </div>
           )}
         </div>

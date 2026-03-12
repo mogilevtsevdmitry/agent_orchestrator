@@ -11,6 +11,7 @@ class RunInputFile(BaseModel):
     name: str = Field(min_length=1, max_length=255, description="File name")
     content: str = Field(description="UTF-8 file content")
     mime_type: str = Field("text/plain", description="MIME type")
+    relative_path: str | None = Field(None, description="Optional relative path for folder uploads")
 
 
 class RunProjectSource(BaseModel):
@@ -35,6 +36,7 @@ class RunProjectSource(BaseModel):
 class CreateRunRequest(BaseModel):
     user_task: str = Field("", description="Task description")
     agent: str | None = Field(None, description="Agent name to use")
+    execution_mode: Literal["auto", "direct"] = Field("auto", description="Execution mode for selected agent")
     workspace_id: str | None = Field(None, description="Workspace ID for project-scoped runs")
     idempotency_key: str | None = Field(
         None,
@@ -107,14 +109,21 @@ class UpdatePipelineRequest(BaseModel):
 
 
 class RunPipelineRequest(BaseModel):
-    user_task: str = Field(min_length=1, description="Task description for run context")
+    user_task: str = Field("", description="Task description for run context")
     idempotency_key: str | None = Field(
         None,
         min_length=1,
         max_length=128,
         description="Idempotency key for safe run creation",
     )
+    input_files: list[RunInputFile] = Field(default_factory=list, description="Additional input files")
     config: dict | None = Field(None, description="Run configuration overrides")
+
+    @model_validator(mode="after")
+    def validate_task_inputs(self) -> RunPipelineRequest:
+        if not self.user_task.strip() and not self.input_files:
+            raise ValueError("Either user_task or input_files must be provided")
+        return self
 
 
 # ── Workspace ────────────────────────────────────────

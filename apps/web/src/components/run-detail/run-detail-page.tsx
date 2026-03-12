@@ -1,8 +1,11 @@
 import { useParams } from "react-router-dom";
 import * as Tabs from "@radix-ui/react-tabs";
+import { useQuery } from "@tanstack/react-query";
+import { Download, FileText } from "lucide-react";
 import { toast } from "sonner";
 import { useRunDetail } from "@/hooks/use-run-detail";
 import { useRunAction } from "@/hooks/use-runs";
+import { api } from "@/lib/api-client";
 import { useTranslation } from "@/lib/i18n";
 import { RunHeader } from "./run-header";
 import { StepTimeline } from "./step-timeline";
@@ -25,6 +28,11 @@ export function RunDetailPage() {
   const { t } = useTranslation();
   const { id } = useParams<{ id: string }>();
   const runDetailQuery = useRunDetail(id);
+  const artifactsQuery = useQuery({
+    queryKey: ["run-artifacts", id],
+    queryFn: () => api.getRunArtifacts(id as string),
+    enabled: Boolean(id),
+  });
   const runActionMutation = useRunAction();
 
   function handleAction(action: string, comment?: string, stepId?: string) {
@@ -63,13 +71,66 @@ export function RunDetailPage() {
   }
 
   const { run, steps } = runDetailQuery.data;
+  const artifacts = artifactsQuery.data ?? [];
+  const reportArtifacts = artifacts.filter((artifact) => {
+    const tags = Array.isArray(artifact.tags) ? artifact.tags : [];
+    if (tags.includes("report")) {
+      return true;
+    }
+    return /(?:^|[-_/])(report|review-report|отчет|отчёт)(?:[-_.\/]|$)/i.test(artifact.path);
+  });
   const failedStepId = [...steps]
     .sort((a, b) => b.order - a.order)
     .find((step) => step.status === "failed")?.id ?? null;
 
+  async function downloadArtifact(artifactId: string, path: string) {
+    try {
+      const blob = await api.downloadRunArtifact(run.id, artifactId);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = path.split("/").pop() || `${artifactId}.txt`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t("runDetail.downloadFailed");
+      toast.error(message);
+    }
+  }
+
   return (
     <div>
       <RunHeader run={run} failedStepId={failedStepId} onAction={handleAction} />
+
+      {reportArtifacts.length > 0 && (
+        <section className="mb-6 rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-4">
+          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-foreground">{t("runDetail.generatedReportsTitle")}</div>
+              <p className="mt-1 text-sm text-muted-foreground">{t("runDetail.generatedReportsDescription")}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {reportArtifacts.map((artifact) => {
+                const filename = artifact.path.split("/").pop() || artifact.id;
+                return (
+                  <button
+                    key={artifact.id}
+                    type="button"
+                    onClick={() => void downloadArtifact(artifact.id, artifact.path)}
+                    className="inline-flex max-w-full items-center gap-2 rounded-lg border border-emerald-500/30 bg-background/70 px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-background"
+                  >
+                    <FileText className="h-4 w-4 flex-shrink-0 text-emerald-400" />
+                    <span className="max-w-[18rem] truncate">{filename}</span>
+                    <Download className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
 
       <Tabs.Root defaultValue="steps">
         <Tabs.List className="flex border-b border-border mb-6 -mt-2">
@@ -88,6 +149,11 @@ export function RunDetailPage() {
               {tab === "steps" && steps.length > 0 && (
                 <span className="ml-1.5 rounded-full bg-muted px-1.5 py-0.5 text-xs">
                   {steps.length}
+                </span>
+              )}
+              {tab === "artifacts" && artifacts.length > 0 && (
+                <span className="ml-1.5 rounded-full bg-muted px-1.5 py-0.5 text-xs">
+                  {artifacts.length}
                 </span>
               )}
             </Tabs.Trigger>

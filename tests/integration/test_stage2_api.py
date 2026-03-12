@@ -207,6 +207,36 @@ class TestCreateRunOrchestration:
         ).scalars().all()
         assert [step.agent_name for step in steps] == ["Business Architect", "Tech Lead"]
 
+    async def test_create_run_direct_execution_skips_pre_analysis_for_explicit_agent(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Code Review")
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={
+                "user_task": "Проведи код-ревью модуля авторизации и верни замечания.",
+                "agent": "Code Review",
+                "execution_mode": "direct",
+            },
+        )
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert run.config["pre_analysis"]["enabled"] is False
+
+        steps = (
+            await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == ["Code Review"]
+        assert steps[0].input_data["phase"] == "execution"
+        assert steps[0].input_data["direct_execution"] is True
+
     async def test_create_run_accepts_input_files_and_local_project_source(
         self,
         api_client: AsyncClient,
@@ -245,13 +275,55 @@ class TestCreateRunOrchestration:
         assert run is not None
         assert run.workspace_id == workspace_id
         assert "Сделай README" in run.user_task
+        assert run.config["display_title"] == "Файл: task.md"
         assert run.config["project_context"]["working_directory"] == "projects/demo"
         assert run.config["input_files"][0]["name"] == "task.md"
+        assert run.config["input_files"][0]["relative_path"] == "task.md"
 
         steps = (
             await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
         ).scalars().all()
         assert steps[0].input_data["project_context"]["working_directory"] == "projects/demo"
+
+    async def test_create_run_preserves_relative_paths_for_folder_uploads(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Code Review")
+
+        resp = await api_client.post(
+            "/api/v1/runs",
+            json={
+                "user_task": "Проведи код-ревью папки.",
+                "agent": "Code Review",
+                "execution_mode": "direct",
+                "input_files": [
+                    {
+                        "name": "auth.ts",
+                        "relative_path": "src/modules/auth/auth.ts",
+                        "content": "export const auth = true;",
+                        "mime_type": "text/typescript",
+                    },
+                    {
+                        "name": "index.ts",
+                        "relative_path": "src/modules/auth/index.ts",
+                        "content": "export * from './auth';",
+                        "mime_type": "text/typescript",
+                    },
+                ],
+            },
+        )
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert "src/modules/auth/auth.ts" in run.user_task
+        assert run.config["input_files"][0]["relative_path"] == "src/modules/auth/auth.ts"
+        assert run.config["input_files"][1]["relative_path"] == "src/modules/auth/index.ts"
+        assert run.config["display_title"] == "Проведи код ревью папки"
 
 
 # ── Tenant isolation for runs ────────────────────────

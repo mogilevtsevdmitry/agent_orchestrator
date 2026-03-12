@@ -194,12 +194,15 @@ export function QuickRunForm({
     const payload: CreateRunRequest = {
       user_task: task.trim(),
       agent: selectedAgent || undefined,
+      execution_mode: selectedAgent ? "direct" : "auto",
       workspace_id: selectedWorkspace || undefined,
       input_files:
         inputFiles.length > 0
           ? await Promise.all(
               inputFiles.map(async (file) => ({
                 name: file.name,
+                relative_path:
+                  (file as File & { webkitRelativePath?: string }).webkitRelativePath?.trim() || undefined,
                 content: await file.text(),
                 mime_type: file.type || "text/plain",
               })),
@@ -269,7 +272,9 @@ export function QuickRunForm({
                   </option>
                 ))}
               </select>
-              <p className="mt-1 text-xs text-muted-foreground">{t("createRun.agentHelp")}</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {selectedAgent ? t("createRun.agentDirectHelp") : t("createRun.agentHelp")}
+              </p>
             </div>
 
             <div>

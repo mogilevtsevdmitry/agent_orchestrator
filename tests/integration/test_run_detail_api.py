@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
@@ -349,6 +350,54 @@ class TestArtifactContent:
         assert resp.status_code == 200
         assert resp.text == "final text"
         assert "attachment; filename=\"output.md\"" in resp.headers["content-disposition"]
+
+    async def test_download_artifact_prefers_file_content_over_step_output(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        run_id, step_id = await _seed_run(db_session)
+        artifact_id = str(uuid.uuid4())
+
+        step = await db_session.get(StepModel, step_id)
+        assert step is not None
+        step.output_data = {
+            "content": '{"version":"agent_result_v1","summary":"json fallback"}',
+            "summary": "json fallback",
+        }
+
+        relative_path = f"runs/{run_id}/steps/{step_id}/review-report.md"
+        target = tmp_path / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# Full Review Report\n\n## Summary\nReadable markdown.", encoding="utf-8")
+
+        db_session.add(ArtifactModel(
+            id=artifact_id,
+            step_id=step_id,
+            run_id=run_id,
+            path=relative_path,
+            mime_type="text/markdown",
+            size_bytes=target.stat().st_size,
+            tags=["generated", "report"],
+        ))
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+        import apps.api.routers.runs as runs_router
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+        monkeypatch.setattr(runs_router, "get_settings", lambda: type("S", (), {"artifacts_dir": tmp_path})())
+
+        resp = await api_client.get(f"/api/v1/runs/{run_id}/artifacts/{artifact_id}/download")
+        assert resp.status_code == 200
+        assert resp.text == "# Full Review Report\n\n## Summary\nReadable markdown."
+        assert "attachment; filename=\"review-report.md\"" in resp.headers["content-disposition"]
 
     async def test_get_artifact_content_from_structured_output(self, api_client: AsyncClient, db_session: AsyncSession):
         run_id, step_id = await _seed_run(db_session)

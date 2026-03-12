@@ -83,3 +83,17 @@ def test_execution_step_gets_phase_aware_implementation_contract() -> None:
 
     assert any("You are already the assigned executor" in message.content for message in messages)
     assert any("prefer local project actions over GitHub repository actions" in message.content for message in messages)
+
+
+def test_report_request_adds_artifact_create_contract_without_tool_grants() -> None:
+    agent = _make_agent(tool_grants=[])
+    step = StepSchema(
+        run_id="run-1",
+        title="Code Review Report",
+        instruction="Проведи код-ревью и создай отчет в формате Markdown отдельным файлом.",
+    )
+
+    messages = ContextBuilder().build(agent=agent, step=step, prior_outputs=[])
+
+    assert any("platform.artifact.create" in message.content for message in messages)
+    assert any("downloadable report/file" in message.content for message in messages)

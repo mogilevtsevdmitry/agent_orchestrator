@@ -154,6 +154,28 @@ class TestPipelineRuns:
         assert transitions_resp.status_code == 200
         assert isinstance(transitions_resp.json(), list)
 
+    async def test_run_pipeline_accepts_input_files_without_task_text(self, api_client: AsyncClient) -> None:
+        create_resp = await api_client.post("/api/v1/pipelines", json=_minimal_pipeline("Pipeline Folder Review"))
+        pipeline_id = create_resp.json()["id"]
+
+        run_resp = await api_client.post(
+            f"/api/v1/pipelines/{pipeline_id}/run",
+            json={
+                "user_task": "",
+                "input_files": [
+                    {
+                        "name": "auth.ts",
+                        "relative_path": "src/auth/auth.ts",
+                        "content": "export const auth = true;",
+                        "mime_type": "text/typescript",
+                    }
+                ],
+            },
+        )
+        assert run_resp.status_code == 201
+        assert run_resp.json()["status"] == "ready"
+        assert run_resp.json()["display_title"] == "Файл: src/auth/auth.ts"
+
     async def test_pipeline_run_404(self, api_client: AsyncClient) -> None:
         resp = await api_client.get(f"/api/v1/pipeline-runs/{uuid.uuid4()}")
         assert resp.status_code == 404
