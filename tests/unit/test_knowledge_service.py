@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from libs.domain.db.models import (
     AgentKnowledgeProfileModel,
+    ContextBuildProfileModel,
     IngestionJobModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
@@ -300,4 +301,108 @@ async def test_retrieve_applies_profile_source_restrictions_and_context_budget(d
     assert result["retrieval_profile_id"] == profile.id
     assert result["knowledge_profile_id"] == agent_profile.id
     assert result["estimated_context_tokens"] == 6
+    assert result["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_build_context_uses_context_profile_and_citations(db_session):
+    source = KnowledgeSourceModel(
+        id=str(uuid.uuid4()),
+        name="Architecture",
+        slug="architecture",
+        type="local_directory",
+        workspace_id="ws-1",
+        root_path="/tmp/a",
+        source_uri="/tmp/a",
+        status="indexed",
+    )
+    retrieval_profile = RetrievalProfileModel(
+        id=str(uuid.uuid4()),
+        name="Context Retrieval",
+        slug="context-retrieval",
+        top_k=5,
+        max_context_tokens=20,
+        source_scope_mode="selected",
+        allowed_source_ids_json=[source.id],
+    )
+    context_profile = ContextBuildProfileModel(
+        id=str(uuid.uuid4()),
+        name="Architect Context",
+        slug="architect-context",
+        max_tokens=10,
+        diversity_limit_per_document=1,
+        group_by_document=True,
+        preserve_headings=True,
+        include_citations=True,
+        priority_order_json=["relevance"],
+    )
+    agent_profile = AgentKnowledgeProfileModel(
+        id=str(uuid.uuid4()),
+        name="Architect",
+        slug="architect",
+        retrieval_profile_id=retrieval_profile.id,
+        context_build_profile_id=context_profile.id,
+        allowed_source_ids_json=[source.id],
+    )
+    document = KnowledgeDocumentModel(
+        id=str(uuid.uuid4()),
+        source_id=source.id,
+        workspace_id="ws-1",
+        path="/tmp/a.md",
+        relative_path="a.md",
+        name="a.md",
+        extension=".md",
+        mime_type="text/markdown",
+        checksum="a",
+        size_bytes=10,
+        status="indexed",
+        title="A",
+        raw_text_length=10,
+        normalized_text_length=10,
+    )
+    chunks = [
+        KnowledgeChunkModel(
+            id=str(uuid.uuid4()),
+            document_id=document.id,
+            source_id=source.id,
+            workspace_id="ws-1",
+            chunk_index=idx,
+            content=content,
+            token_count=5,
+            char_count=len(content),
+            heading_context="Architecture > Runtime",
+            embedding_status="completed",
+        )
+        for idx, content in enumerate(
+            [
+                "Scheduler coordinates worker execution.",
+                "Planner produces a decomposed delivery plan.",
+            ]
+        )
+    ]
+    embeddings = [
+        KnowledgeEmbeddingModel(
+            id=str(uuid.uuid4()),
+            chunk_id=chunk.id,
+            embedding_model="local-hash-v1",
+            vector_dimensions=96,
+            embedding_vector=_build_embedding_vector(chunk.content),
+        )
+        for chunk in chunks
+    ]
+    db_session.add_all([source, retrieval_profile, context_profile, agent_profile, document, *chunks, *embeddings])
+    await db_session.commit()
+
+    service = KnowledgeService(db_session)
+    result = await service.build_context(
+        query_text="scheduler worker planner",
+        workspace_id="ws-1",
+        knowledge_profile_id=agent_profile.id,
+    )
+
+    assert result["context_build_profile_id"] == context_profile.id
+    assert result["retrieval_profile_id"] == retrieval_profile.id
+    assert len(result["selected_chunk_ids"]) == 1
+    assert source.id in result["context_text"]
+    assert "Architecture > Runtime" in result["context_text"]
     assert result["truncated"] is True

@@ -8,10 +8,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apps.api.dependencies import get_db
 from apps.api.schemas.knowledge_profiles import (
     AgentKnowledgeProfileResponse,
+    BuildKnowledgeContextRequest,
+    BuildKnowledgeContextResponse,
+    ContextBuildProfileResponse,
     CreateAgentKnowledgeProfileRequest,
+    CreateContextBuildProfileRequest,
     ManagedKnowledgeRetrieveRequest,
     ManagedKnowledgeRetrieveResponse,
     UpdateAgentKnowledgeProfileRequest,
+    UpdateContextBuildProfileRequest,
 )
 from apps.api.schemas.requests import (
     CreateKnowledgeSourceRequest,
@@ -184,6 +189,23 @@ def _agent_knowledge_profile_to_response(profile) -> AgentKnowledgeProfileRespon
         context_build_profile_id=profile.context_build_profile_id,
         artifacts_access_mode=profile.artifacts_access_mode,
         can_trigger_reindex=profile.can_trigger_reindex,
+        created_at=profile.created_at,
+        updated_at=profile.updated_at,
+    )
+
+
+def _context_build_profile_to_response(profile) -> ContextBuildProfileResponse:
+    return ContextBuildProfileResponse(
+        id=profile.id,
+        name=profile.name,
+        slug=profile.slug,
+        description=profile.description,
+        max_tokens=profile.max_tokens,
+        diversity_limit_per_document=profile.diversity_limit_per_document,
+        group_by_document=profile.group_by_document,
+        preserve_headings=profile.preserve_headings,
+        include_citations=profile.include_citations,
+        priority_order_json=profile.priority_order_json if profile.priority_order_json else [],
         created_at=profile.created_at,
         updated_at=profile.updated_at,
     )
@@ -450,6 +472,56 @@ async def update_agent_knowledge_profile(
     return _agent_knowledge_profile_to_response(profile)
 
 
+# ── Context Build Profiles ──────────────────────────────────────────────────
+
+
+@router.get("/context-build-profiles", response_model=list[ContextBuildProfileResponse])
+async def list_context_build_profiles(
+    db: AsyncSession = Depends(get_db),
+) -> list[ContextBuildProfileResponse]:
+    svc = KnowledgeService(db)
+    profiles = await svc.list_context_build_profiles()
+    return [_context_build_profile_to_response(profile) for profile in profiles]
+
+
+@router.post("/context-build-profiles", response_model=ContextBuildProfileResponse, status_code=201)
+async def create_context_build_profile(
+    body: CreateContextBuildProfileRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ContextBuildProfileResponse:
+    svc = KnowledgeService(db)
+    profile = await svc.create_context_build_profile(body.model_dump(exclude_none=True))
+    return _context_build_profile_to_response(profile)
+
+
+@router.get("/context-build-profiles/{profile_id}", response_model=ContextBuildProfileResponse)
+async def get_context_build_profile(
+    profile_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> ContextBuildProfileResponse:
+    svc = KnowledgeService(db)
+    profile = await svc.get_context_build_profile(profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Context build profile not found")
+    return _context_build_profile_to_response(profile)
+
+
+@router.patch("/context-build-profiles/{profile_id}", response_model=ContextBuildProfileResponse)
+async def update_context_build_profile(
+    profile_id: str,
+    body: UpdateContextBuildProfileRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ContextBuildProfileResponse:
+    updates = body.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
+    svc = KnowledgeService(db)
+    profile = await svc.update_context_build_profile(profile_id, updates)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Context build profile not found")
+    return _context_build_profile_to_response(profile)
+
+
 # ── Retrieval Logs ───────────────────────────────────────────────────────────
 
 
@@ -513,3 +585,24 @@ async def retrieve_context_managed(
         knowledge_profile_id=body.knowledge_profile_id,
     )
     return ManagedKnowledgeRetrieveResponse(**result)
+
+
+@router.post("/build-context", response_model=BuildKnowledgeContextResponse)
+async def build_knowledge_context(
+    body: BuildKnowledgeContextRequest,
+    db: AsyncSession = Depends(get_db),
+) -> BuildKnowledgeContextResponse:
+    svc = KnowledgeService(db)
+    result = await svc.build_context(
+        query_text=body.query_text,
+        workspace_id=body.workspace_id,
+        run_id=body.run_id,
+        step_id=body.step_id,
+        agent_id=body.agent_id,
+        top_k=body.top_k,
+        source_ids=body.source_ids,
+        retrieval_profile_id=body.retrieval_profile_id,
+        knowledge_profile_id=body.knowledge_profile_id,
+        context_build_profile_id=body.context_build_profile_id,
+    )
+    return BuildKnowledgeContextResponse(**result)

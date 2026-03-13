@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import (
     AgentKnowledgeProfileModel,
+    ContextBuildProfileModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
     KnowledgeSourceModel,
@@ -379,6 +380,40 @@ class TestAgentKnowledgeProfiles:
         assert resp.status_code == 404
 
 
+@pytest.mark.asyncio
+class TestContextBuildProfiles:
+
+    async def test_create_and_update_context_profile(self, api_client: AsyncClient, db_session: AsyncSession):
+        _override_db(db_session)
+
+        create_resp = await api_client.post(
+            "/api/v1/knowledge/context-build-profiles",
+            json={
+                "name": "Architect Context",
+                "max_tokens": 3000,
+                "diversity_limit_per_document": 2,
+                "include_citations": True,
+            },
+        )
+        assert create_resp.status_code == 201
+        profile = create_resp.json()
+        assert profile["name"] == "Architect Context"
+        assert profile["slug"] == "architect-context"
+
+        patch_resp = await api_client.patch(
+            f"/api/v1/knowledge/context-build-profiles/{profile['id']}",
+            json={"max_tokens": 1200, "group_by_document": False},
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()
+        assert patched["max_tokens"] == 1200
+        assert patched["group_by_document"] is False
+
+        list_resp = await api_client.get("/api/v1/knowledge/context-build-profiles")
+        assert list_resp.status_code == 200
+        assert any(item["id"] == profile["id"] for item in list_resp.json())
+
+
 # ── Retrieval Logs ────────────────────────────────────
 
 
@@ -570,3 +605,84 @@ class TestRetrievalRuntime:
         assert data["retrieval_profile_id"] == retrieval_profile.id
         assert data["knowledge_profile_id"] == agent_profile.id
         assert data["chunks"][0]["source_id"] == source.id
+
+    async def test_build_context_uses_context_profile(self, api_client: AsyncClient, db_session: AsyncSession):
+        source = await _seed_source(
+            db_session,
+            type="local_directory",
+            workspace_id="ws-1",
+            status="indexed",
+        )
+        retrieval_profile = RetrievalProfileModel(
+            id=str(uuid.uuid4()),
+            name="Context Retrieval",
+            slug=f"context-retrieval-{uuid.uuid4().hex[:6]}",
+            top_k=5,
+            max_context_tokens=20,
+            source_scope_mode="selected",
+            allowed_source_ids_json=[source.id],
+        )
+        context_profile = ContextBuildProfileModel(
+            id=str(uuid.uuid4()),
+            name="Architect Context",
+            slug=f"architect-context-{uuid.uuid4().hex[:6]}",
+            max_tokens=10,
+            diversity_limit_per_document=1,
+            include_citations=True,
+            group_by_document=True,
+        )
+        agent_profile = AgentKnowledgeProfileModel(
+            id=str(uuid.uuid4()),
+            name="Architect",
+            slug=f"architect-{uuid.uuid4().hex[:6]}",
+            retrieval_profile_id=retrieval_profile.id,
+            context_build_profile_id=context_profile.id,
+            allowed_source_ids_json=[source.id],
+        )
+        document = KnowledgeDocumentModel(
+            id=str(uuid.uuid4()),
+            source_id=source.id,
+            workspace_id="ws-1",
+            path="/tmp/context.md",
+            name="context.md",
+            extension=".md",
+            status="indexed",
+        )
+        chunks = [
+            KnowledgeChunkModel(
+                id=str(uuid.uuid4()),
+                document_id=document.id,
+                source_id=source.id,
+                workspace_id="ws-1",
+                chunk_index=index,
+                content=content,
+                token_count=5,
+                char_count=len(content),
+                heading_context="Architecture > Runtime",
+                embedding_status="completed",
+            )
+            for index, content in enumerate(
+                [
+                    "Scheduler coordinates worker execution",
+                    "Planner decomposes work items",
+                ]
+            )
+        ]
+        db_session.add_all([retrieval_profile, context_profile, agent_profile, document, *chunks])
+        await db_session.commit()
+        _override_db(db_session)
+
+        resp = await api_client.post(
+            "/api/v1/knowledge/build-context",
+            json={
+                "query_text": "scheduler planner execution",
+                "workspace_id": "ws-1",
+                "knowledge_profile_id": agent_profile.id,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["context_build_profile_id"] == context_profile.id
+        assert len(data["selected_chunk_ids"]) == 1
+        assert "Architecture > Runtime" in data["context_text"]
+        assert source.id in data["context_text"]

@@ -44,6 +44,43 @@ class AgentKnowledgeProfileResponse(BaseModel):
     updated_at: datetime | None = None
 
 
+class CreateContextBuildProfileRequest(BaseModel):
+    name: str
+    description: str = ""
+    max_tokens: int = 4000
+    diversity_limit_per_document: int = 3
+    group_by_document: bool = True
+    preserve_headings: bool = True
+    include_citations: bool = True
+    priority_order_json: list[str] = Field(default_factory=list)
+
+
+class UpdateContextBuildProfileRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    max_tokens: int | None = None
+    diversity_limit_per_document: int | None = None
+    group_by_document: bool | None = None
+    preserve_headings: bool | None = None
+    include_citations: bool | None = None
+    priority_order_json: list[str] | None = None
+
+
+class ContextBuildProfileResponse(BaseModel):
+    id: str
+    name: str
+    slug: str
+    description: str = ""
+    max_tokens: int = 4000
+    diversity_limit_per_document: int = 3
+    group_by_document: bool = True
+    preserve_headings: bool = True
+    include_citations: bool = True
+    priority_order_json: list[str] = []
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
 class ManagedKnowledgeRetrieveRequest(BaseModel):
     query_text: str
     workspace_id: str | None = None
@@ -54,6 +91,10 @@ class ManagedKnowledgeRetrieveRequest(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     retrieval_profile_id: str | None = None
     knowledge_profile_id: str | None = None
+
+
+class BuildKnowledgeContextRequest(ManagedKnowledgeRetrieveRequest):
+    context_build_profile_id: str | None = None
 
 
 class ManagedRetrievalChunkResponse(BaseModel):
@@ -76,3 +117,21 @@ class ManagedKnowledgeRetrieveResponse(BaseModel):
     estimated_context_tokens: int = 0
     truncated: bool = False
     chunks: list[ManagedRetrievalChunkResponse] = []
+
+
+class KnowledgeContextCitationResponse(BaseModel):
+    chunk_id: str
+    document_id: str
+    source_id: str
+
+
+class BuildKnowledgeContextResponse(BaseModel):
+    retrieval_log_id: str
+    retrieval_profile_id: str | None = None
+    knowledge_profile_id: str | None = None
+    context_build_profile_id: str | None = None
+    estimated_tokens: int = 0
+    truncated: bool = False
+    selected_chunk_ids: list[str] = []
+    citations: list[KnowledgeContextCitationResponse] = []
+    context_text: str

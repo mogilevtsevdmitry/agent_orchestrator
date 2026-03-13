@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import (
     AgentKnowledgeProfileModel,
+    ContextBuildProfileModel,
     IngestionJobModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
@@ -248,6 +249,49 @@ class KnowledgeService:
     ) -> AgentKnowledgeProfileModel | None:
         """Update an agent knowledge profile."""
         profile = await self.get_agent_knowledge_profile(profile_id)
+        if not profile:
+            return None
+
+        for key, value in data.items():
+            if value is not None:
+                setattr(profile, key, value)
+
+        if "name" in data and data["name"] is not None:
+            profile.slug = _slugify(str(data["name"]))
+
+        await self._db.commit()
+        await self._db.refresh(profile)
+        return profile
+
+    async def create_context_build_profile(self, data: dict) -> ContextBuildProfileModel:
+        """Create a new context build profile."""
+        name = data.get("name", "")
+        profile = ContextBuildProfileModel(
+            id=str(uuid.uuid4()),
+            slug=_slugify(name),
+            **data,
+        )
+        self._db.add(profile)
+        await self._db.commit()
+        await self._db.refresh(profile)
+        return profile
+
+    async def list_context_build_profiles(self) -> list[ContextBuildProfileModel]:
+        """List all context build profiles."""
+        stmt = select(ContextBuildProfileModel).order_by(ContextBuildProfileModel.created_at.desc())
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def get_context_build_profile(
+        self, profile_id: str
+    ) -> ContextBuildProfileModel | None:
+        """Get a context build profile by ID."""
+        return await self._db.get(ContextBuildProfileModel, profile_id)
+
+    async def update_context_build_profile(
+        self, profile_id: str, data: dict
+    ) -> ContextBuildProfileModel | None:
+        """Update a context build profile."""
+        profile = await self.get_context_build_profile(profile_id)
         if not profile:
             return None
 
@@ -522,10 +566,124 @@ class KnowledgeService:
                     "content": chunk.content,
                     "token_count": chunk.token_count,
                     "char_count": chunk.char_count,
+                    "heading_context": chunk.heading_context,
                     "score": int(round(next(score for score, _, _, c in scored if c.id == chunk.id))),
                 }
                 for chunk in selected
             ],
+        }
+
+    async def build_context(
+        self,
+        *,
+        query_text: str,
+        workspace_id: str | None = None,
+        run_id: str | None = None,
+        step_id: str | None = None,
+        agent_id: str | None = None,
+        top_k: int = 5,
+        source_ids: list[str] | None = None,
+        retrieval_profile_id: str | None = None,
+        knowledge_profile_id: str | None = None,
+        context_build_profile_id: str | None = None,
+    ) -> dict:
+        """Retrieve chunks and assemble a context payload according to a build profile."""
+        knowledge_profile = None
+        if knowledge_profile_id:
+            knowledge_profile = await self.get_agent_knowledge_profile(knowledge_profile_id)
+            if knowledge_profile and not context_build_profile_id:
+                context_build_profile_id = knowledge_profile.context_build_profile_id
+
+        retrieval = await self.retrieve(
+            query_text=query_text,
+            workspace_id=workspace_id,
+            run_id=run_id,
+            step_id=step_id,
+            agent_id=agent_id,
+            top_k=top_k,
+            source_ids=source_ids,
+            retrieval_profile_id=retrieval_profile_id,
+            knowledge_profile_id=knowledge_profile_id,
+            autocommit=False,
+        )
+
+        profile = None
+        if context_build_profile_id:
+            profile = await self.get_context_build_profile(context_build_profile_id)
+
+        max_tokens = int(profile.max_tokens) if profile and profile.max_tokens else 4000
+        diversity_limit = (
+            max(int(profile.diversity_limit_per_document), 1)
+            if profile and profile.diversity_limit_per_document
+            else 3
+        )
+        include_citations = bool(profile.include_citations) if profile else True
+        preserve_headings = bool(profile.preserve_headings) if profile else True
+        group_by_document = bool(profile.group_by_document) if profile else True
+
+        grouped: dict[str, list[dict]] = {}
+        document_counts: dict[str, int] = {}
+        selected_chunks: list[dict] = []
+        estimated_tokens = 0
+        truncated = bool(retrieval.get("truncated"))
+
+        for chunk in retrieval.get("chunks", []):
+            document_id = str(chunk.get("document_id", ""))
+            current_count = document_counts.get(document_id, 0)
+            if current_count >= diversity_limit:
+                truncated = True
+                continue
+            chunk_tokens = int(chunk.get("token_count", 0) or 0)
+            if max_tokens > 0 and selected_chunks and estimated_tokens + chunk_tokens > max_tokens:
+                truncated = True
+                break
+            selected_chunks.append(chunk)
+            estimated_tokens += chunk_tokens
+            document_counts[document_id] = current_count + 1
+            grouped.setdefault(document_id, []).append(chunk)
+
+        blocks: list[str] = []
+        ordered_groups = grouped.items() if group_by_document else [("__flat__", selected_chunks)]
+        for document_id, chunks in ordered_groups:
+            if group_by_document and document_id != "__flat__":
+                header = f"Document {document_id}"
+                blocks.append(f"## {header}")
+            for chunk in chunks:
+                content = str(chunk.get("content", "")).strip()
+                if not content:
+                    continue
+                if preserve_headings and isinstance(chunk.get("heading_context"), str):
+                    heading_context = str(chunk.get("heading_context", "")).strip()
+                    if heading_context:
+                        content = f"{heading_context}\n{content}"
+                if include_citations:
+                    citation = f"[{chunk.get('source_id')}:{chunk.get('document_id')}#{chunk.get('id')}]"
+                    content = f"{content}\n{citation}"
+                blocks.append(content)
+
+        context_text = "\n\n".join(blocks).strip()
+        if not context_text:
+            context_text = "No relevant context found."
+
+        await self._db.commit()
+
+        return {
+            "retrieval_log_id": retrieval["log_id"],
+            "retrieval_profile_id": retrieval.get("retrieval_profile_id"),
+            "knowledge_profile_id": knowledge_profile_id,
+            "context_build_profile_id": context_build_profile_id,
+            "estimated_tokens": estimated_tokens,
+            "truncated": truncated,
+            "selected_chunk_ids": [str(chunk.get("id")) for chunk in selected_chunks],
+            "citations": [
+                {
+                    "chunk_id": str(chunk.get("id")),
+                    "document_id": str(chunk.get("document_id")),
+                    "source_id": str(chunk.get("source_id")),
+                }
+                for chunk in selected_chunks
+            ],
+            "context_text": context_text,
         }
 
     # ── Internal Helpers ─────────────────────────────────────────────────────
