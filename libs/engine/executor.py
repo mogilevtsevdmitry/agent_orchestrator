@@ -78,21 +78,7 @@ class SequentialExecutor:
         if not run:
             return
 
-        # Transition: created → ready → running (or ready → running if already queued)
-        current_status = RunStatus(run.status)
-        if current_status == RunStatus.CREATED:
-            RunStateMachine.validate_transition(current_status, RunStatus.READY)
-            run.status = RunStatus.READY
-            current_status = RunStatus.READY
-
-        RunStateMachine.validate_transition(RunStatus(run.status), RunStatus.RUNNING)
-        run.status = RunStatus.RUNNING
-        run.started_at = datetime.now(UTC)
-        emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "running"})
-        # Persist the state transition immediately so UI does not stay in READY
-        # while long-running steps are executing.
-        await self.session.flush()
-        await self.session.commit()
+        await self._transition_run_to_running(run=run, emitter=emitter)
 
         # Get all steps ordered
         steps = await self._get_steps(run_id)
@@ -155,33 +141,116 @@ class SequentialExecutor:
                     payload={"status": "failed", "error": error_message},
                 )
 
-        # Persist all events
-        for event in emitter.events:
-            self.session.add(
-                EventModel(
-                    id=event.id,
-                    event_type=event.event_type,
-                    run_id=event.run_id,
-                    step_id=event.step_id,
-                    payload=event.payload,
-                    correlation_id=event.correlation_id,
-                    timestamp=event.timestamp,
+        run.updated_at = datetime.now(UTC)
+        await self._persist_emitted_events(emitter=emitter, run_id=run_id)
+
+    async def execute_step(self, run_id: str, step_id: str, agents: dict[str, AgentSchema]) -> None:
+        """Execute a single linear step without replaying the whole run."""
+        emitter = EventEmitter()
+        run = await self._get_run(run_id)
+        if not run:
+            return
+        if self._is_graph_pipeline(run):
+            raise ExecutionError("Step-level execution is not supported for graph pipelines")
+
+        step_model = await self._get_step(run_id, step_id)
+        if not step_model or StepStatus(step_model.status) == StepStatus.COMPLETED:
+            return
+
+        budget_guard = self._build_budget_guard(run)
+        approval_service = ApprovalService(self.session)
+        if budget_guard:
+            spent = await self._get_run_spent(run_id)
+            if spent > 0:
+                budget_guard.record_cost(spent)
+
+        prior_outputs = await self._get_completed_step_contents(run_id, before_order=step_model.order)
+
+        try:
+            if await self._has_incomplete_predecessors(run_id=run_id, step_model=step_model):
+                raise ExecutionError("Cannot execute step while earlier steps are still incomplete")
+
+            await self._transition_run_to_running(run=run, emitter=emitter)
+            await self._sync_external_run_state(run)
+            if run.status in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
+                return
+
+            if step_model.step_type == StepType.APPROVAL_GATE:
+                gate_state = await self._handle_approval_gate(
+                    step_model=step_model,
+                    run=run,
+                    emitter=emitter,
+                    approval_service=approval_service,
                 )
-            )
-            self.session.add(
-                LogEventModel(
-                    id=_uuid(),
-                    run_id=event.run_id or run_id,
-                    step_id=event.step_id,
-                    level=self._event_to_log_level(event.event_type, event.payload or {}),
-                    event_type=str(event.event_type),
-                    message=self._event_to_log_message(event.event_type, event.payload or {}),
-                    payload_json=event.payload or {},
+                if gate_state == "failed":
+                    raise ExecutionError(step_model.error or "Approval gate failed")
+            else:
+                content = await self._execute_agent_step(
+                    run=run,
+                    step_model=step_model,
+                    agents=agents,
+                    emitter=emitter,
+                    prior_outputs=prior_outputs,
+                    budget_guard=budget_guard,
                 )
-            )
+                prior_outputs.append(
+                    self._render_step_output_for_context(
+                        output_data=step_model.output_data if isinstance(step_model.output_data, dict) else {},
+                        fallback_content=content,
+                    )
+                )
+
+                governance_outcome = await self._apply_governance_step_outcome(
+                    run=run,
+                    step_model=step_model,
+                    agents=agents,
+                    emitter=emitter,
+                )
+                if governance_outcome != "paused":
+                    execution_outcome = await self._apply_execution_step_outcome(
+                        run=run,
+                        step_model=step_model,
+                        agents=agents,
+                        emitter=emitter,
+                    )
+                    if execution_outcome != "paused":
+                        await self._apply_validation_step_outcome(
+                            run=run,
+                            step_model=step_model,
+                            agents=agents,
+                            emitter=emitter,
+                        )
+
+            if run.status == RunStatus.RUNNING and not await self._has_incomplete_steps(run_id):
+                run.status = RunStatus.COMPLETED
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
+
+        except ExecutionError as exc:
+            if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
+                error_message = str(exc) or "Execution failed"
+                run.status = RunStatus.FAILED
+                run.error = error_message
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(
+                    EventType.RUN_STATUS_CHANGED,
+                    run_id=run_id,
+                    payload={"status": "failed", "error": error_message},
+                )
+        except Exception as exc:
+            if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
+                error_message = str(exc) or "Execution failed"
+                run.status = RunStatus.FAILED
+                run.error = error_message
+                run.finished_at = datetime.now(UTC)
+                emitter.emit(
+                    EventType.RUN_STATUS_CHANGED,
+                    run_id=run_id,
+                    payload={"status": "failed", "error": error_message},
+                )
 
         run.updated_at = datetime.now(UTC)
-        await self.session.commit()
+        await self._persist_emitted_events(emitter=emitter, run_id=run_id)
 
     async def _execute_linear_pipeline(
         self,
@@ -679,6 +748,12 @@ class SequentialExecutor:
         )
         return list(result.scalars().all())
 
+    async def _get_step(self, run_id: str, step_id: str) -> StepModel | None:
+        result = await self.session.execute(
+            select(StepModel).where(StepModel.run_id == run_id, StepModel.id == step_id)
+        )
+        return result.scalar_one_or_none()
+
     async def _get_run_spent(self, run_id: str) -> float:
         result = await self.session.execute(
             select(LedgerEventModel).where(LedgerEventModel.run_id == run_id)
@@ -687,6 +762,46 @@ class SequentialExecutor:
 
     async def _sync_external_run_state(self, run: RunModel) -> None:
         await self.session.refresh(run, attribute_names=["status", "blocked_reason", "updated_at"])
+
+    async def _transition_run_to_running(self, *, run: RunModel, emitter: EventEmitter) -> None:
+        current_status = RunStatus(run.status)
+        if current_status == RunStatus.CREATED:
+            RunStateMachine.validate_transition(current_status, RunStatus.READY)
+            run.status = RunStatus.READY
+
+        if RunStatus(run.status) != RunStatus.RUNNING:
+            RunStateMachine.validate_transition(RunStatus(run.status), RunStatus.RUNNING)
+            run.status = RunStatus.RUNNING
+            run.started_at = run.started_at or datetime.now(UTC)
+            emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run.id, payload={"status": "running"})
+            await self.session.flush()
+            await self.session.commit()
+
+    async def _persist_emitted_events(self, *, emitter: EventEmitter, run_id: str) -> None:
+        for event in emitter.events:
+            self.session.add(
+                EventModel(
+                    id=event.id,
+                    event_type=event.event_type,
+                    run_id=event.run_id,
+                    step_id=event.step_id,
+                    payload=event.payload,
+                    correlation_id=event.correlation_id,
+                    timestamp=event.timestamp,
+                )
+            )
+            self.session.add(
+                LogEventModel(
+                    id=_uuid(),
+                    run_id=event.run_id or run_id,
+                    step_id=event.step_id,
+                    level=self._event_to_log_level(event.event_type, event.payload or {}),
+                    event_type=str(event.event_type),
+                    message=self._event_to_log_message(event.event_type, event.payload or {}),
+                    payload_json=event.payload or {},
+                )
+            )
+        await self.session.commit()
 
     def _is_graph_pipeline(self, run: RunModel) -> bool:
         pipeline = run.pipeline
@@ -3465,8 +3580,8 @@ class SequentialExecutor:
                 return value.strip()[:500]
         return (fallback_content or "").strip()[:500]
 
-    async def _get_completed_step_contents(self, run_id: str) -> list[str]:
-        result = await self.session.execute(
+    async def _get_completed_step_contents(self, run_id: str, before_order: int | None = None) -> list[str]:
+        stmt = (
             select(StepModel)
             .where(
                 StepModel.run_id == run_id,
@@ -3474,6 +3589,9 @@ class SequentialExecutor:
             )
             .order_by(StepModel.order.asc())
         )
+        if before_order is not None:
+            stmt = stmt.where(StepModel.order < before_order)
+        result = await self.session.execute(stmt)
         contents: list[str] = []
         for step in result.scalars().all():
             output_data = step.output_data if isinstance(step.output_data, dict) else {}
@@ -3486,6 +3604,29 @@ class SequentialExecutor:
             if rendered:
                 contents.append(rendered)
         return contents
+
+    async def _has_incomplete_predecessors(self, *, run_id: str, step_model: StepModel) -> bool:
+        result = await self.session.execute(
+            select(StepModel.id)
+            .where(
+                StepModel.run_id == run_id,
+                StepModel.order < step_model.order,
+                StepModel.status != StepStatus.COMPLETED,
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
+
+    async def _has_incomplete_steps(self, run_id: str) -> bool:
+        result = await self.session.execute(
+            select(StepModel.id)
+            .where(
+                StepModel.run_id == run_id,
+                StepModel.status != StepStatus.COMPLETED,
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none() is not None
 
     def _render_step_output_for_context(
         self,
