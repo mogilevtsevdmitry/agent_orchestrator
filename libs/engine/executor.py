@@ -1010,17 +1010,8 @@ class SequentialExecutor:
             )
             raise
 
-        step_model.status = StepStatus.COMPLETED
-        self._ensure_requested_artifact(
-            run=run,
-            step_model=step_model,
-            step_output=final_step_output,
-            final_content=final_content,
-        )
         step_model.output_data = final_step_output  # type: ignore[assignment]
         step_model.output_summary = self._derive_output_summary(final_step_output, final_content)
-        step_model.completed_at = datetime.now(UTC)
-        emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
         self._record_text_artifact(
             run_id=run_id,
             step_id=step_model.id,
@@ -1029,6 +1020,40 @@ class SequentialExecutor:
             mime_type="text/markdown",
             emitter=emitter,
         )
+        self._ensure_requested_artifact(
+            run=run,
+            step_model=step_model,
+            step_output=final_step_output,
+            final_content=final_content,
+        )
+        quality_ok, validation_status, quality_error = self._evaluate_quality_gate(
+            run=run,
+            step_model=step_model,
+            step_output=final_step_output,
+            final_content=final_content,
+        )
+        step_model.validation_status = validation_status
+        if not quality_ok:
+            self._record_diagnostic_artifact(
+                run_id=run_id,
+                step_id=step_model.id,
+                step_model=step_model,
+                error=quality_error or "Quality gate failed",
+                llm_contents=llm_contents,
+                output_data=final_step_output,
+                emitter=emitter,
+            )
+            self._mark_step_failed(
+                step_model=step_model,
+                run_id=run_id,
+                emitter=emitter,
+                error=quality_error or "Quality gate failed",
+            )
+            raise ExecutionError(quality_error or "Quality gate failed")
+
+        step_model.status = StepStatus.COMPLETED
+        step_model.completed_at = datetime.now(UTC)
+        emitter.emit(EventType.STEP_COMPLETED, run_id=run_id, step_id=step_model.id)
         return final_content
 
     def _ensure_requested_artifact(
@@ -3809,6 +3834,52 @@ class SequentialExecutor:
             if isinstance(value, str) and value.strip():
                 return value.strip()[:500]
         return (fallback_content or "").strip()[:500]
+
+    def _evaluate_quality_gate(
+        self,
+        *,
+        run: RunModel,
+        step_model: StepModel,
+        step_output: dict[str, Any],
+        final_content: str,
+    ) -> tuple[bool, str, str | None]:
+        config = run.config if isinstance(run.config, dict) else {}
+        gates = config.get("quality_gates")
+        if not isinstance(gates, dict) or not gates.get("enabled"):
+            return True, "", None
+
+        from libs.observability.evaluator import StepEvaluator
+
+        contract_errors: list[str] = []
+        required_output_keys = gates.get("required_output_keys", [])
+        if isinstance(required_output_keys, list):
+            missing_keys = [
+                str(key)
+                for key in required_output_keys
+                if str(key).strip() and not step_output.get(str(key))
+            ]
+            if missing_keys:
+                contract_errors.append(f"Missing required output keys: {', '.join(missing_keys)}")
+
+        min_output_chars = int(gates.get("min_output_chars", 0) or 0)
+        stripped_content = final_content.strip()
+        if min_output_chars > 0 and len(stripped_content) < min_output_chars:
+            contract_errors.append(
+                f"Output is too short for quality gate ({len(stripped_content)} < {min_output_chars})"
+            )
+
+        evaluator = StepEvaluator()
+        evaluation = evaluator.evaluate(final_content, contract_errors=contract_errors or None)
+        min_overall_score = float(gates.get("min_overall_score", 0.0) or 0.0)
+        if min_overall_score > 0 and evaluation.overall_score < min_overall_score:
+            contract_errors.append(
+                f"Overall quality score {evaluation.overall_score:.1f} is below required {min_overall_score:.1f}"
+            )
+
+        if contract_errors:
+            gate_name = str(gates.get("profile_name") or "default")
+            return False, "failed", f"Quality gate '{gate_name}' failed: {'; '.join(contract_errors)}"
+        return True, "passed", None
 
     async def _get_completed_step_contents(self, run_id: str, before_order: int | None = None) -> list[str]:
         stmt = (
