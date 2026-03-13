@@ -20,6 +20,7 @@ from libs.domain.enums import (
     StepStatus,
     StepType,
     ToolMode,
+    WorkItemStatus,
     WorkspaceStatus,
     WriteScope,
 )
@@ -189,6 +190,22 @@ class RunSchema(BaseModel):
     resume_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class WorkItemSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    workspace_id: str | None = None
+    parent_work_item_id: str | None = None
+    root_work_item_id: str | None = None
+    run_id: str | None = None
+    title: str
+    description: str = ""
+    kind: str = "task"
+    status: WorkItemStatus = WorkItemStatus.PENDING
+    depends_on_json: list[str] = Field(default_factory=list)
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 

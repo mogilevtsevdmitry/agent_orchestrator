@@ -242,6 +242,28 @@ class RunModel(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+class WorkItemModel(Base):
+    __tablename__ = "work_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    parent_work_item_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    root_work_item_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+    kind: Mapped[str] = mapped_column(String(40), default="task", index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    depends_on_json: Mapped[dict] = mapped_column(JSONB, default=list)
+    metadata_json: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        Index("ix_work_items_root_parent", "root_work_item_id", "parent_work_item_id"),
+    )
+
+
 class PipelineNodeExecutionModel(Base):
     __tablename__ = "pipeline_node_executions"
 

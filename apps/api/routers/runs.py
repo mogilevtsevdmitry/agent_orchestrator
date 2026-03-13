@@ -30,6 +30,7 @@ from apps.api.schemas.responses import (
     StepResponse,
     UsageResponse,
 )
+from apps.api.schemas.work_items import RunTreeNodeResponse, RunTreeResponse, RunTreeSummaryResponse
 from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ArtifactModel,
@@ -1033,6 +1034,22 @@ async def get_run_children(
     return [_run_response(run) for run in result.scalars().all()]
 
 
+@router.get("/{run_id}/tree", response_model=RunTreeResponse)
+async def get_run_tree(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> RunTreeResponse:
+    run = await _get_run_or_404(run_id, db, tenant_context)
+    root_run_id = run.root_run_id or run.id
+    stmt = select(RunModel).where(RunModel.root_run_id == root_run_id)
+    if tenant_context:
+        stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+    result = await db.execute(stmt.order_by(RunModel.created_at.asc()))
+    runs = result.scalars().all()
+    return _build_run_tree_response(runs, run_id)
+
+
 @router.get("/{run_id}/steps", response_model=list[StepResponse])
 async def get_run_steps(
     run_id: str,
@@ -1448,6 +1465,54 @@ async def _get_run_or_404(
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     return run
+
+
+def _build_run_tree_response(runs: list[RunModel], root_run_id: str) -> RunTreeResponse:
+    runs_by_id = {run.id: run for run in runs}
+    children_by_parent: dict[str, list[RunModel]] = {}
+
+    for run in runs:
+        if run.parent_run_id:
+            children_by_parent.setdefault(run.parent_run_id, []).append(run)
+
+    if root_run_id not in runs_by_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    leaf_runs = 0
+    max_depth = 0
+    statuses: dict[str, int] = {}
+
+    def build_node(run: RunModel, depth: int) -> RunTreeNodeResponse:
+        nonlocal leaf_runs, max_depth
+        max_depth = max(max_depth, depth)
+        statuses[run.status] = statuses.get(run.status, 0) + 1
+        children = sorted(
+            children_by_parent.get(run.id, []),
+            key=lambda child: (child.created_at or run.created_at, child.id),
+        )
+        if not children:
+            leaf_runs += 1
+        return RunTreeNodeResponse(
+            id=run.id,
+            user_task=run.user_task,
+            status=run.status,
+            workspace_id=run.workspace_id,
+            parent_run_id=run.parent_run_id,
+            root_run_id=run.root_run_id or run.id,
+            created_at=run.created_at,
+            updated_at=run.updated_at,
+            children=[build_node(child, depth + 1) for child in children],
+        )
+
+    return RunTreeResponse(
+        root=build_node(runs_by_id[root_run_id], 0),
+        summary=RunTreeSummaryResponse(
+            total_runs=len(runs),
+            leaf_runs=leaf_runs,
+            max_depth=max_depth,
+            statuses=statuses,
+        ),
+    )
 
 
 async def _get_artifact_or_404(

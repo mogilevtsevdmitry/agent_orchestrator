@@ -15,6 +15,7 @@ from apps.api.routers import (
     pipelines,
     providers,
     runs,
+    work_items,
     workspaces,
 )
 from libs.domain.config import get_settings
@@ -49,3 +50,4 @@ app.include_router(filesystem.router)
 app.include_router(pipelines.router)
 app.include_router(pipelines.templates_router)
 app.include_router(pipelines.pipeline_runs_router)
+app.include_router(work_items.router)

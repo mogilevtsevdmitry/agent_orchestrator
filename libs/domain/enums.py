@@ -13,6 +13,16 @@ class RunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class WorkItemStatus(StrEnum):
+    PENDING = "pending"
+    READY = "ready"
+    IN_PROGRESS = "in_progress"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 class StepStatus(StrEnum):
     PENDING = "pending"
     READY = "ready"
