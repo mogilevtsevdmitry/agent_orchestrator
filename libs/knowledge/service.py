@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import math
 import re
 import time
 import uuid
@@ -17,6 +18,7 @@ from libs.domain.db.models import (
     IngestionJobModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
+    KnowledgeEmbeddingModel,
     KnowledgeSourceModel,
     RetrievalLogModel,
     RetrievalProfileModel,
@@ -274,9 +276,10 @@ class KnowledgeService:
                         continue
 
                     document = await self._upsert_document(source, path, text)
-                    chunk_count = await self._replace_chunks(source, document, text)
+                    chunk_count, embedding_count = await self._replace_chunks(source, document, text)
                     processed += 1
                     chunks_created += chunk_count
+                    job.embeddings_created += embedding_count
                 except Exception:
                     failed += 1
 
@@ -321,7 +324,7 @@ class KnowledgeService:
         source_ids: list[str] | None = None,
         autocommit: bool = True,
     ) -> dict:
-        """Retrieve top chunks using keyword scoring and write retrieval log."""
+        """Retrieve top chunks using semantic-first scoring and write retrieval log."""
         started = time.perf_counter()
         top_k = max(1, min(int(top_k), 50))
         source_ids = source_ids or []
@@ -334,17 +337,24 @@ class KnowledgeService:
             stmt = stmt.where(KnowledgeChunkModel.source_id.in_(source_ids))
 
         chunks = list((await self._db.execute(stmt)).scalars().all())
+        embeddings_by_chunk = await self._load_embeddings([chunk.id for chunk in chunks])
+        query_embedding = _build_embedding_vector(query_text)
 
-        scored: list[tuple[int, KnowledgeChunkModel]] = []
+        scored: list[tuple[float, float, int, KnowledgeChunkModel]] = []
         for chunk in chunks:
             content = (chunk.content or "").lower()
-            score = sum(content.count(token) for token in tokens)
-            if score > 0:
-                scored.append((score, chunk))
+            keyword_score = sum(content.count(token) for token in tokens)
+            semantic_score = _cosine_similarity(
+                query_embedding,
+                embeddings_by_chunk.get(chunk.id) or _build_embedding_vector(chunk.content or ""),
+            )
+            combined_score = (semantic_score * 1000.0) + (keyword_score * 25.0)
+            if combined_score > 0:
+                scored.append((combined_score, semantic_score, keyword_score, chunk))
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        selected = [chunk for _, chunk in scored[:top_k]]
-        matched_ids = [chunk.id for _, chunk in scored]
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        selected = [chunk for _, _, _, chunk in scored[:top_k]]
+        matched_ids = [chunk.id for _, _, _, chunk in scored]
         selected_ids = [chunk.id for chunk in selected]
         latency_ms = int((time.perf_counter() - started) * 1000)
         estimated_context_tokens = sum(chunk.token_count or 0 for chunk in selected)
@@ -382,7 +392,7 @@ class KnowledgeService:
                     "content": chunk.content,
                     "token_count": chunk.token_count,
                     "char_count": chunk.char_count,
-                    "score": next(score for score, c in scored if c.id == chunk.id),
+                    "score": int(round(next(score for score, _, _, c in scored if c.id == chunk.id))),
                 }
                 for chunk in selected
             ],
@@ -494,15 +504,27 @@ class KnowledgeService:
         source: KnowledgeSourceModel,
         document: KnowledgeDocumentModel,
         text: str,
-    ) -> int:
-        await self._db.execute(
-            delete(KnowledgeChunkModel).where(KnowledgeChunkModel.document_id == document.id)
+    ) -> tuple[int, int]:
+        existing_chunk_ids = list(
+            (
+                await self._db.execute(
+                    select(KnowledgeChunkModel.id).where(KnowledgeChunkModel.document_id == document.id)
+                )
+            ).scalars().all()
         )
+        if existing_chunk_ids:
+            await self._db.execute(
+                delete(KnowledgeEmbeddingModel).where(KnowledgeEmbeddingModel.chunk_id.in_(existing_chunk_ids))
+            )
+        await self._db.execute(delete(KnowledgeChunkModel).where(KnowledgeChunkModel.document_id == document.id))
         chunks = _chunk_text(text)
+        embeddings_created = 0
         for idx, content in enumerate(chunks):
+            chunk_id = str(uuid.uuid4())
+            embedding_vector = _build_embedding_vector(content)
             self._db.add(
                 KnowledgeChunkModel(
-                    id=str(uuid.uuid4()),
+                    id=chunk_id,
                     document_id=document.id,
                     source_id=source.id,
                     workspace_id=source.workspace_id,
@@ -514,13 +536,35 @@ class KnowledgeService:
                     heading_context="",
                     language="",
                     metadata_json={},
-                    embedding_status="pending",
+                    embedding_status="completed",
                 )
             )
+            self._db.add(
+                KnowledgeEmbeddingModel(
+                    id=str(uuid.uuid4()),
+                    chunk_id=chunk_id,
+                    embedding_model="local-hash-v1",
+                    vector_dimensions=len(embedding_vector),
+                    embedding_vector=embedding_vector,
+                )
+            )
+            embeddings_created += 1
         document.chunks_count = len(chunks)
         document.section_count = len(chunks)
         await self._db.flush()
-        return len(chunks)
+        return len(chunks), embeddings_created
+
+    async def _load_embeddings(self, chunk_ids: list[str]) -> dict[str, list[float]]:
+        if not chunk_ids:
+            return {}
+        result = await self._db.execute(
+            select(KnowledgeEmbeddingModel).where(KnowledgeEmbeddingModel.chunk_id.in_(chunk_ids))
+        )
+        embeddings: dict[str, list[float]] = {}
+        for row in result.scalars().all():
+            vector = row.embedding_vector if isinstance(row.embedding_vector, list) else []
+            embeddings[row.chunk_id] = [float(value) for value in vector]
+        return embeddings
 
     async def _count_documents(self, source_id: str) -> int:
         result = await self._db.execute(
@@ -573,3 +617,38 @@ def _chunk_text(text: str, max_chars: int = 1200) -> list[str]:
 def _tokenize(text: str) -> list[str]:
     raw_tokens = re.findall(r"\w+", text.lower())
     return [token for token in raw_tokens if len(token) >= 2]
+
+
+def _char_ngrams(text: str, n: int = 3) -> list[str]:
+    normalized = re.sub(r"\s+", " ", text.lower()).strip()
+    if not normalized:
+        return []
+    if len(normalized) <= n:
+        return [normalized]
+    return [normalized[index:index + n] for index in range(len(normalized) - n + 1)]
+
+
+def _build_embedding_vector(text: str, dimensions: int = 96) -> list[float]:
+    features = [f"tok:{token}" for token in _tokenize(text)]
+    features.extend(f"chr:{ngram}" for ngram in _char_ngrams(text))
+    vector = [0.0] * dimensions
+    if not features:
+        return vector
+
+    for feature in features:
+        index = int(hashlib.sha256(feature.encode("utf-8")).hexdigest(), 16) % dimensions
+        vector[index] += 1.0
+
+    norm = math.sqrt(sum(value * value for value in vector))
+    if norm <= 0:
+        return vector
+    return [value / norm for value in vector]
+
+
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    if not left or not right:
+        return 0.0
+    size = min(len(left), len(right))
+    if size == 0:
+        return 0.0
+    return sum(left[index] * right[index] for index in range(size))
