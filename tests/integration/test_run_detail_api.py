@@ -65,6 +65,9 @@ class TestRunResponseExtended:
         assert "blocked_reason" in run
         assert "current_step_order" in run
         assert "retry_count" in run
+        assert "parent_run_id" in run
+        assert run["parent_run_id"] is None
+        assert run["root_run_id"] == run_id
         assert "started_at" in run
         assert "finished_at" in run
 
@@ -139,6 +142,47 @@ class TestGetRunSteps:
 
     async def test_steps_404(self, api_client: AsyncClient):
         resp = await api_client.get(f"/api/v1/runs/{uuid.uuid4()}/steps")
+        assert resp.status_code == 404
+
+
+# ── Children endpoint ────────────────────────────────
+
+
+@pytest.mark.asyncio
+class TestGetRunChildren:
+
+    async def test_list_children(self, api_client: AsyncClient, db_session: AsyncSession):
+        parent_id, _ = await _seed_run(db_session)
+        child_id = str(uuid.uuid4())
+        db_session.add(
+            RunModel(
+                id=child_id,
+                user_task="Child task",
+                status="created",
+                parent_run_id=parent_id,
+                root_run_id=parent_id,
+            )
+        )
+        await db_session.commit()
+
+        from apps.api.dependencies import get_db
+        from apps.api.main import app
+
+        async def override():
+            yield db_session
+
+        app.dependency_overrides[get_db] = override
+
+        resp = await api_client.get(f"/api/v1/runs/{parent_id}/children")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+        assert data[0]["id"] == child_id
+        assert data[0]["parent_run_id"] == parent_id
+        assert data[0]["root_run_id"] == parent_id
+
+    async def test_children_404(self, api_client: AsyncClient):
+        resp = await api_client.get(f"/api/v1/runs/{uuid.uuid4()}/children")
         assert resp.status_code == 404
 
 

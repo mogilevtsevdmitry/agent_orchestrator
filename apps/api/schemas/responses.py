@@ -57,6 +57,8 @@ class RunResponse(BaseModel):
     status: str
     config: dict[str, Any] | None = None
     workspace_id: str | None = None
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
     blocked_reason: str | None = None
     current_step_order: int = 0
     retry_count: int = 0

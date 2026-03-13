@@ -228,6 +228,8 @@ class RunModel(Base):
     config: Mapped[dict] = mapped_column(JSONB, default=dict)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    root_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     pipeline_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     current_step_order: Mapped[int] = mapped_column(Integer, default=0)
     current_agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

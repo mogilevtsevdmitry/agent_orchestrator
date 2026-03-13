@@ -67,6 +67,8 @@ def _run_response(r: RunModel) -> RunResponse:
         status=r.status,
         config=r.config,
         workspace_id=getattr(r, "workspace_id", None),
+        parent_run_id=getattr(r, "parent_run_id", None),
+        root_run_id=getattr(r, "root_run_id", None) or r.id,
         blocked_reason=getattr(r, "blocked_reason", None),
         current_step_order=getattr(r, "current_step_order", 0),
         retry_count=getattr(r, "retry_count", 0),
@@ -107,8 +109,18 @@ async def create_run(
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
-    registry = AgentRegistryService(db)
+    parent_run: RunModel | None = None
     effective_workspace_id = tenant_context.tenant_id if tenant_context else body.workspace_id
+    if body.parent_run_id:
+        parent_run = await _get_run_or_404(body.parent_run_id, db, tenant_context)
+        if effective_workspace_id and parent_run.workspace_id != effective_workspace_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Child run workspace must match parent run workspace",
+            )
+        effective_workspace_id = effective_workspace_id or parent_run.workspace_id
+
+    registry = AgentRegistryService(db)
     workspace_filter = effective_workspace_id
     agents = await registry.list_runtime_agents(
         enabled_only=True,
@@ -210,6 +222,8 @@ async def create_run(
             **execution_context,
         },
         workspace_id=effective_workspace_id,
+        parent_run_id=parent_run.id if parent_run else None,
+        root_run_id=(parent_run.root_run_id or parent_run.id) if parent_run else run_id,
     )
     db.add(run)
     for order, planned_step in enumerate(planned_steps):
@@ -1003,6 +1017,20 @@ async def get_run(
         run=_run_response(run),
         steps=[_step_response(s) for s in steps],
     )
+
+
+@router.get("/{run_id}/children", response_model=list[RunResponse])
+async def get_run_children(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> list[RunResponse]:
+    await _get_run_or_404(run_id, db, tenant_context)
+    stmt = select(RunModel).where(RunModel.parent_run_id == run_id).order_by(RunModel.created_at.asc())
+    if tenant_context:
+        stmt = stmt.where(RunModel.workspace_id == tenant_context.tenant_id)
+    result = await db.execute(stmt)
+    return [_run_response(run) for run in result.scalars().all()]
 
 
 @router.get("/{run_id}/steps", response_model=list[StepResponse])

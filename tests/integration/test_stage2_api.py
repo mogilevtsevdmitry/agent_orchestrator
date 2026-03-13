@@ -63,8 +63,8 @@ async def _seed_workspace(db: AsyncSession, root: Path, workspace_id: str = "ws-
     db.add(
         WorkspaceModel(
             id=workspace_id,
-            name="Workspace",
-            slug="workspace",
+            name=f"Workspace {workspace_id}",
+            slug=f"workspace-{workspace_id}",
             root_directory=str(root),
             agents_directory=str(root / "agents"),
             documents_directory=str(root / "docs"),
@@ -292,6 +292,65 @@ class TestCreateRunOrchestration:
         assert [step.agent_name for step in steps] == ["Frontend Developer", "QA"]
         assert steps[0].input_data["planned_execution"] is True
         assert steps[1].title == "Validate flow"
+
+    async def test_create_child_run_inherits_root_and_workspace(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_pre_analysis_stack(db_session)
+        workspace_id = await _seed_workspace(db_session, tmp_path / "workspace")
+
+        parent_resp = await api_client.post(
+            "/api/v1/runs",
+            json={"user_task": "Design parent delivery", "workspace_id": workspace_id},
+        )
+        assert parent_resp.status_code == 201
+        parent_id = parent_resp.json()["id"]
+
+        child_resp = await api_client.post(
+            "/api/v1/runs",
+            json={"user_task": "Implement child task", "parent_run_id": parent_id},
+        )
+
+        assert child_resp.status_code == 201
+        child_data = child_resp.json()
+        assert child_data["parent_run_id"] == parent_id
+        assert child_data["root_run_id"] == parent_id
+        assert child_data["workspace_id"] == workspace_id
+
+    async def test_create_child_run_rejects_workspace_mismatch(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+        tmp_path: Path,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_pre_analysis_stack(db_session)
+        parent_workspace_id = await _seed_workspace(db_session, tmp_path / "workspace-a", workspace_id="ws-parent")
+        child_workspace_id = await _seed_workspace(db_session, tmp_path / "workspace-b", workspace_id="ws-child")
+
+        parent_resp = await api_client.post(
+            "/api/v1/runs",
+            json={"user_task": "Design parent delivery", "workspace_id": parent_workspace_id},
+        )
+        assert parent_resp.status_code == 201
+
+        child_resp = await api_client.post(
+            "/api/v1/runs",
+            json={
+                "user_task": "Implement child task",
+                "parent_run_id": parent_resp.json()["id"],
+                "workspace_id": child_workspace_id,
+            },
+        )
+
+        assert child_resp.status_code == 400
+        assert child_resp.json()["detail"] == "Child run workspace must match parent run workspace"
 
     async def test_create_run_with_explicit_governance_agent_stops_at_that_step(
         self,

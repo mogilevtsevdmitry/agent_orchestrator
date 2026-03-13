@@ -179,6 +179,8 @@ class RunSchema(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     workspace_id: str | None = None
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
     pipeline_id: str | None = None
     current_step_order: int = 0
     current_agent_id: str | None = None

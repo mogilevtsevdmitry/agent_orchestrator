@@ -38,6 +38,7 @@ class CreateRunRequest(BaseModel):
     agent: str | None = Field(None, description="Agent name to use")
     execution_mode: Literal["auto", "direct", "planned"] = Field("auto", description="Execution mode for selected agent")
     workspace_id: str | None = Field(None, description="Workspace ID for project-scoped runs")
+    parent_run_id: str | None = Field(None, description="Parent run ID for child runs")
     idempotency_key: str | None = Field(
         None,
         min_length=1,
