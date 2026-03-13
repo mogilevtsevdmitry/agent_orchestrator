@@ -10,6 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import (
+    AgentKnowledgeProfileModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
     KnowledgeSourceModel,
@@ -329,6 +330,55 @@ class TestRetrievalProfiles:
         assert resp.status_code == 404
 
 
+@pytest.mark.asyncio
+class TestAgentKnowledgeProfiles:
+
+    async def test_create_and_update_agent_profile(self, api_client: AsyncClient, db_session: AsyncSession):
+        retrieval_profile = RetrievalProfileModel(
+            id=str(uuid.uuid4()),
+            name="Project Retrieval",
+            slug=f"project-retrieval-{uuid.uuid4().hex[:6]}",
+            top_k=4,
+        )
+        db_session.add(retrieval_profile)
+        await db_session.commit()
+        _override_db(db_session)
+
+        create_resp = await api_client.post(
+            "/api/v1/knowledge/agent-profiles",
+            json={
+                "name": "Architect Profile",
+                "allowed_source_ids_json": ["src-1"],
+                "allowed_source_types_json": ["local_directory"],
+                "retrieval_profile_id": retrieval_profile.id,
+                "artifacts_access_mode": "read_only",
+            },
+        )
+        assert create_resp.status_code == 201
+        profile = create_resp.json()
+        assert profile["name"] == "Architect Profile"
+        assert profile["slug"] == "architect-profile"
+        assert profile["retrieval_profile_id"] == retrieval_profile.id
+
+        patch_resp = await api_client.patch(
+            f"/api/v1/knowledge/agent-profiles/{profile['id']}",
+            json={"can_trigger_reindex": True, "description": "Project-level access"},
+        )
+        assert patch_resp.status_code == 200
+        patched = patch_resp.json()
+        assert patched["can_trigger_reindex"] is True
+        assert patched["description"] == "Project-level access"
+
+        list_resp = await api_client.get("/api/v1/knowledge/agent-profiles")
+        assert list_resp.status_code == 200
+        assert any(item["id"] == profile["id"] for item in list_resp.json())
+
+    async def test_get_agent_profile_404(self, api_client: AsyncClient, db_session: AsyncSession):
+        _override_db(db_session)
+        resp = await api_client.get(f"/api/v1/knowledge/agent-profiles/{uuid.uuid4()}")
+        assert resp.status_code == 404
+
+
 # ── Retrieval Logs ────────────────────────────────────
 
 
@@ -426,3 +476,97 @@ class TestRetrievalRuntime:
         logs = await api_client.get("/api/v1/knowledge/retrieval-logs")
         assert logs.status_code == 200
         assert len(logs.json()) >= 1
+
+    async def test_managed_retrieve_uses_profiles(self, api_client: AsyncClient, db_session: AsyncSession):
+        source = await _seed_source(
+            db_session,
+            type="local_directory",
+            workspace_id="ws-1",
+            status="indexed",
+        )
+        other_source = await _seed_source(
+            db_session,
+            type="web_source",
+            workspace_id="ws-1",
+            status="indexed",
+            name="Web Notes",
+            slug=f"web-notes-{uuid.uuid4().hex[:6]}",
+        )
+        retrieval_profile = RetrievalProfileModel(
+            id=str(uuid.uuid4()),
+            name="Bounded Retrieval",
+            slug=f"bounded-retrieval-{uuid.uuid4().hex[:6]}",
+            top_k=5,
+            max_context_tokens=8,
+            source_scope_mode="selected",
+            allowed_source_ids_json=[source.id],
+        )
+        agent_profile = AgentKnowledgeProfileModel(
+            id=str(uuid.uuid4()),
+            name="Delivery Architect",
+            slug=f"delivery-architect-{uuid.uuid4().hex[:6]}",
+            retrieval_profile_id=retrieval_profile.id,
+            allowed_source_types_json=["local_directory"],
+        )
+        db_session.add(retrieval_profile)
+        db_session.add(agent_profile)
+
+        doc_a = KnowledgeDocumentModel(
+            id=str(uuid.uuid4()),
+            source_id=source.id,
+            workspace_id="ws-1",
+            path="/tmp/a.md",
+            name="a.md",
+            extension=".md",
+            status="indexed",
+        )
+        doc_b = KnowledgeDocumentModel(
+            id=str(uuid.uuid4()),
+            source_id=other_source.id,
+            workspace_id="ws-1",
+            path="/tmp/b.md",
+            name="b.md",
+            extension=".md",
+            status="indexed",
+        )
+        chunk_a = KnowledgeChunkModel(
+            id=str(uuid.uuid4()),
+            document_id=doc_a.id,
+            source_id=source.id,
+            workspace_id="ws-1",
+            chunk_index=0,
+            content="Scheduler worker orchestration",
+            token_count=5,
+            char_count=30,
+            embedding_status="completed",
+        )
+        chunk_b = KnowledgeChunkModel(
+            id=str(uuid.uuid4()),
+            document_id=doc_b.id,
+            source_id=other_source.id,
+            workspace_id="ws-1",
+            chunk_index=0,
+            content="Gardening flowers plants",
+            token_count=4,
+            char_count=24,
+            embedding_status="completed",
+        )
+        db_session.add_all([doc_a, doc_b, chunk_a, chunk_b])
+        await db_session.commit()
+        _override_db(db_session)
+
+        retrieve = await api_client.post(
+            "/api/v1/knowledge/retrieve-managed",
+            json={
+                "query_text": "scheduler worker orchestration",
+                "workspace_id": "ws-1",
+                "retrieval_profile_id": retrieval_profile.id,
+                "knowledge_profile_id": agent_profile.id,
+            },
+        )
+        assert retrieve.status_code == 200
+        data = retrieve.json()
+        assert data["selected_count"] == 1
+        assert data["retrieval_profile_id"] == retrieval_profile.id
+        assert data["knowledge_profile_id"] == agent_profile.id
+        assert data["chunks"][0]["source_id"] == source.id

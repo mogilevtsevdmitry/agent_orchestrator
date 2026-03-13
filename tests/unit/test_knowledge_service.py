@@ -8,11 +8,13 @@ import pytest
 from sqlalchemy import select
 
 from libs.domain.db.models import (
+    AgentKnowledgeProfileModel,
     IngestionJobModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
     KnowledgeEmbeddingModel,
     KnowledgeSourceModel,
+    RetrievalProfileModel,
 )
 from libs.knowledge.service import KnowledgeService, _build_embedding_vector
 
@@ -152,3 +154,150 @@ async def test_retrieve_prefers_semantic_match_with_embeddings(db_session):
 
     assert result["selected_count"] == 1
     assert result["chunks"][0]["id"] == chunk_a.id
+
+
+@pytest.mark.asyncio
+async def test_retrieve_applies_profile_source_restrictions_and_context_budget(db_session):
+    source_a = KnowledgeSourceModel(
+        id=str(uuid.uuid4()),
+        name="Architecture",
+        slug="architecture",
+        type="local_directory",
+        workspace_id="ws-1",
+        root_path="/tmp/a",
+        source_uri="/tmp/a",
+        status="indexed",
+    )
+    source_b = KnowledgeSourceModel(
+        id=str(uuid.uuid4()),
+        name="Other",
+        slug="other",
+        type="web_source",
+        workspace_id="ws-1",
+        root_path="/tmp/b",
+        source_uri="/tmp/b",
+        status="indexed",
+    )
+    profile = RetrievalProfileModel(
+        id=str(uuid.uuid4()),
+        name="Tight Profile",
+        slug="tight-profile",
+        search_mode="semantic",
+        top_k=5,
+        max_context_tokens=10,
+        source_scope_mode="selected",
+        allowed_source_ids_json=[source_a.id],
+    )
+    agent_profile = AgentKnowledgeProfileModel(
+        id=str(uuid.uuid4()),
+        name="Architect",
+        slug="architect",
+        retrieval_profile_id=profile.id,
+        allowed_source_types_json=["local_directory"],
+    )
+    document_a = KnowledgeDocumentModel(
+        id=str(uuid.uuid4()),
+        source_id=source_a.id,
+        workspace_id="ws-1",
+        path="/tmp/a.md",
+        relative_path="a.md",
+        name="a.md",
+        extension=".md",
+        mime_type="text/markdown",
+        checksum="a",
+        size_bytes=10,
+        status="indexed",
+        title="A",
+        raw_text_length=10,
+        normalized_text_length=10,
+    )
+    document_b = KnowledgeDocumentModel(
+        id=str(uuid.uuid4()),
+        source_id=source_b.id,
+        workspace_id="ws-1",
+        path="/tmp/b.md",
+        relative_path="b.md",
+        name="b.md",
+        extension=".md",
+        mime_type="text/markdown",
+        checksum="b",
+        size_bytes=10,
+        status="indexed",
+        title="B",
+        raw_text_length=10,
+        normalized_text_length=10,
+    )
+    chunk_a1 = KnowledgeChunkModel(
+        id=str(uuid.uuid4()),
+        document_id=document_a.id,
+        source_id=source_a.id,
+        workspace_id="ws-1",
+        chunk_index=0,
+        content="Architecture worker scheduler design",
+        token_count=6,
+        char_count=36,
+        embedding_status="completed",
+    )
+    chunk_a2 = KnowledgeChunkModel(
+        id=str(uuid.uuid4()),
+        document_id=document_a.id,
+        source_id=source_a.id,
+        workspace_id="ws-1",
+        chunk_index=1,
+        content="Architecture API planner runtime",
+        token_count=6,
+        char_count=32,
+        embedding_status="completed",
+    )
+    chunk_b = KnowledgeChunkModel(
+        id=str(uuid.uuid4()),
+        document_id=document_b.id,
+        source_id=source_b.id,
+        workspace_id="ws-1",
+        chunk_index=0,
+        content="Gardening notes and plants",
+        token_count=4,
+        char_count=25,
+        embedding_status="completed",
+    )
+    embeddings = [
+        KnowledgeEmbeddingModel(
+            id=str(uuid.uuid4()),
+            chunk_id=chunk.id,
+            embedding_model="local-hash-v1",
+            vector_dimensions=96,
+            embedding_vector=_build_embedding_vector(chunk.content),
+        )
+        for chunk in (chunk_a1, chunk_a2, chunk_b)
+    ]
+    db_session.add_all(
+        [
+            source_a,
+            source_b,
+            profile,
+            agent_profile,
+            document_a,
+            document_b,
+            chunk_a1,
+            chunk_a2,
+            chunk_b,
+            *embeddings,
+        ]
+    )
+    await db_session.commit()
+
+    service = KnowledgeService(db_session)
+    result = await service.retrieve(
+        query_text="architecture runtime scheduler",
+        workspace_id="ws-1",
+        top_k=5,
+        retrieval_profile_id=profile.id,
+        knowledge_profile_id=agent_profile.id,
+    )
+
+    assert result["selected_count"] == 1
+    assert result["chunks"][0]["source_id"] == source_a.id
+    assert result["retrieval_profile_id"] == profile.id
+    assert result["knowledge_profile_id"] == agent_profile.id
+    assert result["estimated_context_tokens"] == 6
+    assert result["truncated"] is True

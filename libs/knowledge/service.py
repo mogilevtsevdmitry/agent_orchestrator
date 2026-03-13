@@ -15,6 +15,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.domain.db.models import (
+    AgentKnowledgeProfileModel,
     IngestionJobModel,
     KnowledgeChunkModel,
     KnowledgeDocumentModel,
@@ -216,6 +217,51 @@ class KnowledgeService:
         await self._db.refresh(profile)
         return profile
 
+    async def create_agent_knowledge_profile(self, data: dict) -> AgentKnowledgeProfileModel:
+        """Create a new agent knowledge profile."""
+        name = data.get("name", "")
+        profile = AgentKnowledgeProfileModel(
+            id=str(uuid.uuid4()),
+            slug=_slugify(name),
+            **data,
+        )
+        self._db.add(profile)
+        await self._db.commit()
+        await self._db.refresh(profile)
+        return profile
+
+    async def list_agent_knowledge_profiles(self) -> list[AgentKnowledgeProfileModel]:
+        """List all agent knowledge profiles."""
+        stmt = select(AgentKnowledgeProfileModel).order_by(
+            AgentKnowledgeProfileModel.created_at.desc()
+        )
+        return list((await self._db.execute(stmt)).scalars().all())
+
+    async def get_agent_knowledge_profile(
+        self, profile_id: str
+    ) -> AgentKnowledgeProfileModel | None:
+        """Get an agent knowledge profile by ID."""
+        return await self._db.get(AgentKnowledgeProfileModel, profile_id)
+
+    async def update_agent_knowledge_profile(
+        self, profile_id: str, data: dict
+    ) -> AgentKnowledgeProfileModel | None:
+        """Update an agent knowledge profile."""
+        profile = await self.get_agent_knowledge_profile(profile_id)
+        if not profile:
+            return None
+
+        for key, value in data.items():
+            if value is not None:
+                setattr(profile, key, value)
+
+        if "name" in data and data["name"] is not None:
+            profile.slug = _slugify(str(data["name"]))
+
+        await self._db.commit()
+        await self._db.refresh(profile)
+        return profile
+
     # ── Retrieval Logs ────────────────────────────────────────────────────────
 
     async def list_retrieval_logs(
@@ -322,21 +368,83 @@ class KnowledgeService:
         agent_id: str | None = None,
         top_k: int = 5,
         source_ids: list[str] | None = None,
+        retrieval_profile_id: str | None = None,
+        knowledge_profile_id: str | None = None,
         autocommit: bool = True,
     ) -> dict:
         """Retrieve top chunks using semantic-first scoring and write retrieval log."""
         started = time.perf_counter()
         top_k = max(1, min(int(top_k), 50))
-        source_ids = source_ids or []
+        source_filter: set[str] | None = set(source_ids or []) if source_ids else None
+        source_type_filter: set[str] | None = None
+        max_context_tokens = 4000
+
+        retrieval_profile = None
+        if retrieval_profile_id:
+            retrieval_profile = await self.get_retrieval_profile(retrieval_profile_id)
+            if retrieval_profile:
+                top_k = max(1, min(int(retrieval_profile.top_k or top_k), 50))
+                max_context_tokens = max(int(retrieval_profile.max_context_tokens or max_context_tokens), 0)
+                if (
+                    retrieval_profile.source_scope_mode == "selected"
+                    and isinstance(retrieval_profile.allowed_source_ids_json, list)
+                ):
+                    profile_sources = set(retrieval_profile.allowed_source_ids_json)
+                    source_filter = profile_sources if source_filter is None else source_filter & profile_sources
+
+        if knowledge_profile_id:
+            knowledge_profile = await self.get_agent_knowledge_profile(knowledge_profile_id)
+            if knowledge_profile:
+                if not retrieval_profile and knowledge_profile.retrieval_profile_id:
+                    retrieval_profile_id = knowledge_profile.retrieval_profile_id
+                    retrieval_profile = await self.get_retrieval_profile(retrieval_profile_id)
+                    if retrieval_profile:
+                        top_k = max(1, min(int(retrieval_profile.top_k or top_k), 50))
+                        max_context_tokens = max(
+                            int(retrieval_profile.max_context_tokens or max_context_tokens),
+                            0,
+                        )
+                        if (
+                            retrieval_profile.source_scope_mode == "selected"
+                            and isinstance(retrieval_profile.allowed_source_ids_json, list)
+                        ):
+                            profile_sources = set(retrieval_profile.allowed_source_ids_json)
+                            source_filter = (
+                                profile_sources if source_filter is None else source_filter & profile_sources
+                            )
+                if (
+                    isinstance(knowledge_profile.allowed_source_ids_json, list)
+                    and knowledge_profile.allowed_source_ids_json
+                ):
+                    profile_sources = set(knowledge_profile.allowed_source_ids_json)
+                    source_filter = profile_sources if source_filter is None else source_filter & profile_sources
+                if (
+                    isinstance(knowledge_profile.allowed_source_types_json, list)
+                    and knowledge_profile.allowed_source_types_json
+                ):
+                    source_type_filter = set(knowledge_profile.allowed_source_types_json)
         tokens = _tokenize(query_text)
 
         stmt = select(KnowledgeChunkModel)
         if workspace_id is not None:
             stmt = stmt.where(KnowledgeChunkModel.workspace_id == workspace_id)
-        if source_ids:
-            stmt = stmt.where(KnowledgeChunkModel.source_id.in_(source_ids))
+        if source_filter is not None:
+            if not source_filter:
+                chunks: list[KnowledgeChunkModel] = []
+            else:
+                stmt = stmt.where(KnowledgeChunkModel.source_id.in_(sorted(source_filter)))
+                chunks = list((await self._db.execute(stmt)).scalars().all())
+        else:
+            chunks = list((await self._db.execute(stmt)).scalars().all())
 
-        chunks = list((await self._db.execute(stmt)).scalars().all())
+        if source_type_filter:
+            source_types = await self._load_source_types({chunk.source_id for chunk in chunks})
+            chunks = [
+                chunk
+                for chunk in chunks
+                if source_types.get(chunk.source_id) in source_type_filter
+            ]
+
         embeddings_by_chunk = await self._load_embeddings([chunk.id for chunk in chunks])
         query_embedding = _build_embedding_vector(query_text)
 
@@ -353,11 +461,28 @@ class KnowledgeService:
                 scored.append((combined_score, semantic_score, keyword_score, chunk))
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        selected = [chunk for _, _, _, chunk in scored[:top_k]]
+        selected: list[KnowledgeChunkModel] = []
+        estimated_context_tokens = 0
+        truncated = False
+        for _, _, _, chunk in scored:
+            chunk_tokens = int(chunk.token_count or 0)
+            if len(selected) >= top_k:
+                truncated = True
+                break
+            if max_context_tokens > 0 and selected and estimated_context_tokens + chunk_tokens > max_context_tokens:
+                truncated = True
+                break
+            selected.append(chunk)
+            estimated_context_tokens += chunk_tokens
+            if max_context_tokens > 0 and estimated_context_tokens >= max_context_tokens:
+                truncated = len(scored) > len(selected)
+                break
+
         matched_ids = [chunk.id for _, _, _, chunk in scored]
         selected_ids = [chunk.id for chunk in selected]
         latency_ms = int((time.perf_counter() - started) * 1000)
-        estimated_context_tokens = sum(chunk.token_count or 0 for chunk in selected)
+        if len(selected_ids) < min(len(scored), top_k):
+            truncated = True
 
         log = RetrievalLogModel(
             id=str(uuid.uuid4()),
@@ -366,13 +491,14 @@ class KnowledgeService:
             step_id=step_id,
             agent_id=agent_id,
             query_text=query_text,
+            retrieval_profile_id=retrieval_profile_id,
             matched_chunk_ids_json=matched_ids,
             selected_chunk_ids_json=selected_ids,
             total_candidates=len(matched_ids),
             selected_count=len(selected_ids),
             latency_ms=latency_ms,
             estimated_context_tokens=estimated_context_tokens,
-            truncated=False,
+            truncated=truncated,
         )
         self._db.add(log)
         await self._db.flush()
@@ -382,8 +508,12 @@ class KnowledgeService:
         return {
             "log_id": log.id,
             "query_text": query_text,
+            "retrieval_profile_id": retrieval_profile_id,
+            "knowledge_profile_id": knowledge_profile_id,
             "latency_ms": latency_ms,
             "selected_count": len(selected),
+            "estimated_context_tokens": estimated_context_tokens,
+            "truncated": truncated,
             "chunks": [
                 {
                     "id": chunk.id,
@@ -565,6 +695,16 @@ class KnowledgeService:
             vector = row.embedding_vector if isinstance(row.embedding_vector, list) else []
             embeddings[row.chunk_id] = [float(value) for value in vector]
         return embeddings
+
+    async def _load_source_types(self, source_ids: set[str]) -> dict[str, str]:
+        if not source_ids:
+            return {}
+        result = await self._db.execute(
+            select(KnowledgeSourceModel.id, KnowledgeSourceModel.type).where(
+                KnowledgeSourceModel.id.in_(sorted(source_ids))
+            )
+        )
+        return {source_id: source_type for source_id, source_type in result.all()}
 
     async def _count_documents(self, source_id: str) -> int:
         result = await self._db.execute(

@@ -6,6 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import get_db
+from apps.api.schemas.knowledge_profiles import (
+    AgentKnowledgeProfileResponse,
+    CreateAgentKnowledgeProfileRequest,
+    ManagedKnowledgeRetrieveRequest,
+    ManagedKnowledgeRetrieveResponse,
+    UpdateAgentKnowledgeProfileRequest,
+)
 from apps.api.schemas.requests import (
     CreateKnowledgeSourceRequest,
     CreateRetrievalProfileRequest,
@@ -160,6 +167,25 @@ def _retrieval_log_to_response(log) -> RetrievalLogResponse:
         estimated_context_tokens=log.estimated_context_tokens,
         truncated=log.truncated,
         created_at=log.created_at,
+    )
+
+
+def _agent_knowledge_profile_to_response(profile) -> AgentKnowledgeProfileResponse:
+    return AgentKnowledgeProfileResponse(
+        id=profile.id,
+        name=profile.name,
+        slug=profile.slug,
+        description=profile.description,
+        allowed_source_ids_json=profile.allowed_source_ids_json if profile.allowed_source_ids_json else [],
+        allowed_source_types_json=(
+            profile.allowed_source_types_json if profile.allowed_source_types_json else []
+        ),
+        retrieval_profile_id=profile.retrieval_profile_id,
+        context_build_profile_id=profile.context_build_profile_id,
+        artifacts_access_mode=profile.artifacts_access_mode,
+        can_trigger_reindex=profile.can_trigger_reindex,
+        created_at=profile.created_at,
+        updated_at=profile.updated_at,
     )
 
 
@@ -374,6 +400,56 @@ async def update_retrieval_profile(
     return _retrieval_profile_to_response(profile)
 
 
+# ── Agent Knowledge Profiles ────────────────────────────────────────────────
+
+
+@router.get("/agent-profiles", response_model=list[AgentKnowledgeProfileResponse])
+async def list_agent_knowledge_profiles(
+    db: AsyncSession = Depends(get_db),
+) -> list[AgentKnowledgeProfileResponse]:
+    svc = KnowledgeService(db)
+    profiles = await svc.list_agent_knowledge_profiles()
+    return [_agent_knowledge_profile_to_response(profile) for profile in profiles]
+
+
+@router.post("/agent-profiles", response_model=AgentKnowledgeProfileResponse, status_code=201)
+async def create_agent_knowledge_profile(
+    body: CreateAgentKnowledgeProfileRequest,
+    db: AsyncSession = Depends(get_db),
+) -> AgentKnowledgeProfileResponse:
+    svc = KnowledgeService(db)
+    profile = await svc.create_agent_knowledge_profile(body.model_dump(exclude_none=True))
+    return _agent_knowledge_profile_to_response(profile)
+
+
+@router.get("/agent-profiles/{profile_id}", response_model=AgentKnowledgeProfileResponse)
+async def get_agent_knowledge_profile(
+    profile_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> AgentKnowledgeProfileResponse:
+    svc = KnowledgeService(db)
+    profile = await svc.get_agent_knowledge_profile(profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Agent knowledge profile not found")
+    return _agent_knowledge_profile_to_response(profile)
+
+
+@router.patch("/agent-profiles/{profile_id}", response_model=AgentKnowledgeProfileResponse)
+async def update_agent_knowledge_profile(
+    profile_id: str,
+    body: UpdateAgentKnowledgeProfileRequest,
+    db: AsyncSession = Depends(get_db),
+) -> AgentKnowledgeProfileResponse:
+    updates = body.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
+    svc = KnowledgeService(db)
+    profile = await svc.update_agent_knowledge_profile(profile_id, updates)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Agent knowledge profile not found")
+    return _agent_knowledge_profile_to_response(profile)
+
+
 # ── Retrieval Logs ───────────────────────────────────────────────────────────
 
 
@@ -417,3 +493,23 @@ async def retrieve_context(
         source_ids=body.source_ids,
     )
     return KnowledgeRetrieveResponse(**result)
+
+
+@router.post("/retrieve-managed", response_model=ManagedKnowledgeRetrieveResponse)
+async def retrieve_context_managed(
+    body: ManagedKnowledgeRetrieveRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ManagedKnowledgeRetrieveResponse:
+    svc = KnowledgeService(db)
+    result = await svc.retrieve(
+        query_text=body.query_text,
+        workspace_id=body.workspace_id,
+        run_id=body.run_id,
+        step_id=body.step_id,
+        agent_id=body.agent_id,
+        top_k=body.top_k,
+        source_ids=body.source_ids,
+        retrieval_profile_id=body.retrieval_profile_id,
+        knowledge_profile_id=body.knowledge_profile_id,
+    )
+    return ManagedKnowledgeRetrieveResponse(**result)
