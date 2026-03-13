@@ -1629,7 +1629,7 @@ async def test_enforce_action_runtime_permissions_blocks_disallowed_network_doma
         def check_network(self, domain: str) -> PolicyResult:
             return PolicyResult(allowed=False, reason=f"Domain '{domain}' not in allowed list")
 
-    with patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())):
+    with patch.object(executor._policy_gate, "get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())):
         with pytest.raises(ExecutionError, match="not in allowed list"):
             await executor._enforce_action_runtime_permissions(
                 run=run,
@@ -1667,10 +1667,10 @@ async def test_enforce_action_runtime_permissions_allows_preapproved_file_write(
     }
 
     with (
-        patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
+        patch.object(executor._policy_gate, "get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
         patch.object(executor, "_resolve_workspace_path", AsyncMock(return_value=Path("/tmp/workspace/src/app.py"))),
-        patch.object(executor, "_get_latest_matching_action_approval", AsyncMock(return_value=approval)),
-        patch("libs.engine.executor.ApprovalService.create_approval", new=AsyncMock()) as create_approval,
+        patch.object(executor._policy_gate, "get_latest_matching_action_approval", AsyncMock(return_value=approval)),
+        patch("libs.engine.policy_gate.ApprovalService.create_approval", new=AsyncMock()) as create_approval,
     ):
         await executor._enforce_action_runtime_permissions(
             run=run,
@@ -1720,10 +1720,10 @@ async def test_execute_run_pauses_when_file_write_requires_approval(
     with (
         patch.object(executor, "_get_run", return_value=run),
         patch.object(executor, "_get_steps", return_value=[step]),
-        patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
+        patch.object(executor._policy_gate, "get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
         patch.object(executor, "_resolve_workspace_path", AsyncMock(return_value=Path("/tmp/workspace/config/app.yml"))),
-        patch.object(executor, "_get_latest_matching_action_approval", AsyncMock(return_value=None)),
-        patch("libs.engine.executor.ApprovalService.create_approval", new=AsyncMock(return_value=approval)) as create_approval,
+        patch.object(executor._policy_gate, "get_latest_matching_action_approval", AsyncMock(return_value=None)),
+        patch("libs.engine.policy_gate.ApprovalService.create_approval", new=AsyncMock(return_value=approval)) as create_approval,
     ):
         await executor.execute_run("run-1", agents)
 
