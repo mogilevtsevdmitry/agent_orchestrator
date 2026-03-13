@@ -10,6 +10,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
@@ -1867,8 +1868,12 @@ class SequentialExecutor:
             "system.file.readall": "system.file.read",
             "system.file.writeall": "system.file.write",
             "github.repo.read": "github.repo.read",
+            "github.branch.create": "github.branch.create",
+            "github.files.commit": "github.files.commit",
+            "github.checks.read": "github.checks.read",
             "github.pr.read": "github.pr.read",
             "github.pr.create": "github.pr.create",
+            "github.pr.merge": "github.pr.merge",
             "github.pr.comment": "github.pr.comment",
             "github.repo.create": "github.repo.create",
             "github.workflow.run": "github.workflow.run",
@@ -1892,8 +1897,12 @@ class SequentialExecutor:
             "system.shell.run": [{"system.shell"}],
             "system.network.fetch": [{"system.network"}],
             "github.repo.read": [{"github.repo.read"}],
+            "github.branch.create": [{"github.pr.create"}],
+            "github.files.commit": [{"github.pr.create"}],
+            "github.checks.read": [{"github.repo.read"}],
             "github.pr.read": [{"github.repo.read"}],
             "github.pr.create": [{"github.pr.create"}],
+            "github.pr.merge": [{"github.pr.merge", "github.pr.create"}],
             "github.pr.comment": [{"github.pr.comment"}],
             "github.repo.create": [{"github.repo.create"}],
             "github.workflow.run": [{"github.workflow.run"}],
@@ -1991,10 +2000,18 @@ class SequentialExecutor:
     ) -> dict[str, Any]:
         if action_type == "github.repo.read":
             return await self._action_github_repo_read(run=run, action=action)
+        if action_type == "github.branch.create":
+            return await self._action_github_branch_create(run=run, action=action)
+        if action_type == "github.files.commit":
+            return await self._action_github_files_commit(run=run, action=action)
+        if action_type == "github.checks.read":
+            return await self._action_github_checks_read(run=run, action=action)
         if action_type == "github.pr.read":
             return await self._action_github_pr_read(run=run, action=action)
         if action_type == "github.repo.create":
             return await self._action_github_repo_create(action=action)
+        if action_type == "github.pr.merge":
+            return await self._action_github_pr_merge(run=run, action=action)
         if action_type == "github.pr.comment":
             return await self._action_github_pr_comment(run=run, action=action)
         if action_type == "github.workflow.run":
@@ -2171,6 +2188,37 @@ class SequentialExecutor:
             "readme_exists": readme_exists,
             "readme_path": readme_path,
             "readme_preview": readme_preview,
+        }
+
+    async def _action_github_branch_create(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(run=run, action=action)
+        branch_name = str(action.get("branch") or action.get("branch_name") or "").strip()
+        if not branch_name:
+            raise ExecutionError("Action 'github.branch.create' requires field 'branch'")
+
+        base_branch = str(action.get("base_branch") or action.get("base") or "").strip() or None
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            created, resolved_base_branch = await self._ensure_github_branch(
+                client=client,
+                headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+                base_branch=base_branch,
+            )
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "branch_name": branch_name,
+            "base_branch": resolved_base_branch,
+            "branch_created": created,
         }
 
     async def _action_local_project_read(self, *, run: RunModel) -> dict[str, Any]:
@@ -2414,6 +2462,54 @@ class SequentialExecutor:
             "workflow_dispatched": True,
         }
 
+    async def _action_github_files_commit(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(run=run, action=action)
+        branch_name = str(action.get("branch") or action.get("branch_name") or "").strip()
+        if not branch_name:
+            raise ExecutionError("Action 'github.files.commit' requires field 'branch'")
+
+        file_specs = self._normalize_github_file_specs(action=action)
+        if not file_specs:
+            raise ExecutionError("Action 'github.files.commit' requires non-empty 'files' payload")
+
+        base_branch = str(action.get("base_branch") or action.get("base") or "").strip() or None
+        commit_message = str(action.get("commit_message") or action.get("message") or "").strip()
+        headers = self._github_headers(connection)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            branch_created, resolved_base_branch = await self._ensure_github_branch(
+                client=client,
+                headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+                base_branch=base_branch,
+            )
+            committed_files = await self._commit_github_files(
+                client=client,
+                headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+                file_specs=file_specs,
+                default_commit_message=commit_message or "chore: update files via Agent Orchestrator",
+            )
+
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "branch_name": branch_name,
+            "base_branch": resolved_base_branch,
+            "branch_created": branch_created,
+            "committed_files": committed_files,
+            "file_count": len(committed_files),
+        }
+
     async def _action_github_pr_create(
         self,
         *,
@@ -2430,31 +2526,165 @@ class SequentialExecutor:
             additional_texts=(step_model.instruction, llm_content, *prior_outputs),
         )
 
-        readme_content = ""
-        raw_readme = action.get("readme_content")
-        if isinstance(raw_readme, str) and raw_readme.strip():
-            readme_content = raw_readme.strip()
-        if not readme_content:
-            readme_content = self._extract_readme_content(llm_content, prior_outputs) or ""
-        if not readme_content:
-            raise ExecutionError(
-                "Action 'github.pr.create' requires 'readme_content' or markdown README in step output"
-            )
+        file_specs = self._normalize_github_file_specs(action=action)
+        if not file_specs:
+            readme_content = ""
+            raw_readme = action.get("readme_content")
+            if isinstance(raw_readme, str) and raw_readme.strip():
+                readme_content = raw_readme.strip()
+            if not readme_content:
+                readme_content = self._extract_readme_content(llm_content, prior_outputs) or ""
+            if not readme_content:
+                raise ExecutionError(
+                    "Action 'github.pr.create' requires 'files', 'readme_content', or markdown README in step output"
+                )
+            file_specs = [{"path": "README.md", "content": readme_content}]
 
         pr_title = str(action.get("title") or self._build_pr_title(run.user_task)).strip()
         pr_body = str(action.get("body") or self._build_pr_body(llm_content)).strip()
         branch_name = str(action.get("branch") or self._build_pr_branch_name(run.id, step_model.order)).strip()
+        base_branch = str(action.get("base_branch") or action.get("base") or "").strip() or None
+        commit_message = str(action.get("commit_message") or action.get("message") or "").strip()
+        update_existing = bool(action.get("update_if_exists", True))
 
         pr_payload = await self._create_github_pr(
             connection=connection,
             owner=owner,
             repo=repo,
             branch_name=branch_name,
-            readme_content=readme_content,
+            file_specs=file_specs,
             pr_title=pr_title,
             pr_body=pr_body,
+            base_branch=base_branch,
+            commit_message=commit_message or "chore: update files via Agent Orchestrator",
+            update_existing=update_existing,
         )
         return {"success": True, **pr_payload}
+
+    async def _action_github_checks_read(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(run=run, action=action)
+        headers = self._github_headers(connection)
+
+        pr_number_raw = action.get("pr_number") if action.get("pr_number") is not None else action.get("number")
+        ref = str(action.get("ref") or action.get("sha") or "").strip()
+        pr_number: int | None = None
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            if pr_number_raw is not None:
+                try:
+                    pr_number = int(pr_number_raw)
+                except (TypeError, ValueError):
+                    raise ExecutionError("Action 'github.checks.read' requires numeric field 'pr_number'") from None
+                pr_response = await client.get(
+                    f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}",
+                    headers=headers,
+                )
+                pr_payload = self._ensure_github_success(pr_response)
+                head = pr_payload.get("head") if isinstance(pr_payload.get("head"), dict) else {}
+                ref = str(head.get("sha") or head.get("ref") or "").strip()
+
+            if not ref:
+                repo_response = await client.get(
+                    f"https://api.github.com/repos/{owner}/{repo}",
+                    headers=headers,
+                )
+                repo_payload = self._ensure_github_success(repo_response)
+                ref = str(repo_payload.get("default_branch") or "main")
+
+            status_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/commits/{quote(ref, safe='')}/status",
+                headers=headers,
+            )
+            status_payload = self._ensure_github_success(status_response)
+
+            checks_response = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/commits/{quote(ref, safe='')}/check-runs",
+                headers=headers,
+            )
+            checks_payload = self._ensure_github_success(checks_response)
+
+        check_runs = []
+        raw_runs = checks_payload.get("check_runs") if isinstance(checks_payload, dict) else []
+        if isinstance(raw_runs, list):
+            for item in raw_runs[:100]:
+                if not isinstance(item, dict):
+                    continue
+                check_runs.append(
+                    {
+                        "name": str(item.get("name", "") or ""),
+                        "status": str(item.get("status", "") or ""),
+                        "conclusion": str(item.get("conclusion", "") or ""),
+                        "html_url": str(item.get("html_url", "") or ""),
+                    }
+                )
+
+        combined_state = self._summarize_github_checks(status_payload=status_payload, check_runs=check_runs)
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "pr_number": pr_number,
+            "ref": ref,
+            "combined_state": combined_state,
+            "status_state": str(status_payload.get("state", "") or ""),
+            "check_runs": check_runs,
+            "total_checks": len(check_runs),
+        }
+
+    async def _action_github_pr_merge(
+        self,
+        *,
+        run: RunModel,
+        action: dict[str, Any],
+    ) -> dict[str, Any]:
+        connection = await self._get_github_connection_or_raise()
+        owner, repo = self._resolve_github_target(run=run, action=action)
+        pr_number_raw = action.get("pr_number") if action.get("pr_number") is not None else action.get("number")
+        try:
+            pr_number = int(pr_number_raw)
+        except (TypeError, ValueError):
+            raise ExecutionError("Action 'github.pr.merge' requires numeric field 'pr_number'") from None
+
+        if bool(action.get("require_green_checks")):
+            checks = await self._action_github_checks_read(
+                run=run,
+                action={**action, "pr_number": pr_number, "owner": owner, "repo": repo},
+            )
+            if checks.get("combined_state") != "success":
+                raise ExecutionError(
+                    f"Cannot merge PR #{pr_number}: required checks are not green ({checks.get('combined_state', 'unknown')})"
+                )
+
+        merge_method = str(action.get("merge_method") or "squash").strip().lower()
+        headers = self._github_headers(connection)
+        payload: dict[str, Any] = {"merge_method": merge_method}
+        commit_title = str(action.get("commit_title") or "").strip()
+        commit_message = str(action.get("commit_message") or "").strip()
+        if commit_title:
+            payload["commit_title"] = commit_title
+        if commit_message:
+            payload["commit_message"] = commit_message
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.put(
+                f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}/merge",
+                headers=headers,
+                json=payload,
+            )
+        result = self._ensure_github_success(response)
+        return {
+            "success": True,
+            "repository": f"{owner}/{repo}",
+            "pr_number": pr_number,
+            "merged": bool(result.get("merged", False)),
+            "message": str(result.get("message", "") or ""),
+            "sha": str(result.get("sha", "") or ""),
+        }
 
     async def _action_system_file_read(self, *, run: RunModel, action: dict[str, Any]) -> dict[str, Any]:
         raw_path = str(action.get("path", "")).strip()
@@ -5172,74 +5402,33 @@ class SequentialExecutor:
         owner: str,
         repo: str,
         branch_name: str,
-        readme_content: str,
+        file_specs: list[dict[str, str]],
         pr_title: str,
         pr_body: str,
+        base_branch: str | None = None,
+        commit_message: str = "chore: update files via Agent Orchestrator",
+        update_existing: bool = True,
     ) -> dict[str, Any]:
-        headers = {
-            "Authorization": f"Bearer {connection.access_token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "agent-orchestrator",
-        }
+        headers = self._github_headers(connection)
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            repo_response = await client.get(
-                f"https://api.github.com/repos/{owner}/{repo}",
+            branch_created, resolved_base_branch = await self._ensure_github_branch(
+                client=client,
                 headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+                base_branch=base_branch,
             )
-            repo_payload = self._ensure_github_success(repo_response)
-            default_branch = str(repo_payload.get("default_branch") or "main")
-
-            base_ref_response = await client.get(
-                f"https://api.github.com/repos/{owner}/{repo}/git/ref/heads/{default_branch}",
+            committed_files = await self._commit_github_files(
+                client=client,
                 headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+                file_specs=file_specs,
+                default_commit_message=commit_message,
             )
-            base_ref_payload = self._ensure_github_success(base_ref_response)
-            base_sha = (
-                (base_ref_payload.get("object") or {}).get("sha")
-                if isinstance(base_ref_payload.get("object"), dict)
-                else None
-            )
-            if not isinstance(base_sha, str) or not base_sha:
-                raise ExecutionError("GitHub API returned empty base commit SHA for default branch")
-
-            create_ref_response = await client.post(
-                f"https://api.github.com/repos/{owner}/{repo}/git/refs",
-                headers=headers,
-                json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
-            )
-            if create_ref_response.status_code not in (201, 422):
-                self._ensure_github_success(create_ref_response)
-
-            readme_sha: str | None = None
-            existing_readme_response = await client.get(
-                f"https://api.github.com/repos/{owner}/{repo}/contents/README.md",
-                headers=headers,
-                params={"ref": branch_name},
-            )
-            if existing_readme_response.status_code == 200:
-                existing_payload = self._ensure_github_success(existing_readme_response)
-                raw_sha = existing_payload.get("sha")
-                if isinstance(raw_sha, str) and raw_sha:
-                    readme_sha = raw_sha
-            elif existing_readme_response.status_code != 404:
-                self._ensure_github_success(existing_readme_response)
-
-            commit_payload: dict[str, Any] = {
-                "message": "docs: add/update README.md via Agent Orchestrator",
-                "content": base64.b64encode(readme_content.encode("utf-8")).decode("ascii"),
-                "branch": branch_name,
-            }
-            if readme_sha:
-                commit_payload["sha"] = readme_sha
-
-            put_readme_response = await client.put(
-                f"https://api.github.com/repos/{owner}/{repo}/contents/README.md",
-                headers=headers,
-                json=commit_payload,
-            )
-            self._ensure_github_success(put_readme_response)
 
             pr_response = await client.post(
                 f"https://api.github.com/repos/{owner}/{repo}/pulls",
@@ -5247,7 +5436,7 @@ class SequentialExecutor:
                 json={
                     "title": pr_title,
                     "head": branch_name,
-                    "base": default_branch,
+                    "base": resolved_base_branch,
                     "body": pr_body,
                     "maintainer_can_modify": True,
                 },
@@ -5260,6 +5449,8 @@ class SequentialExecutor:
                     "pr_number": pr_payload.get("number"),
                     "branch_name": branch_name,
                     "repository": f"{owner}/{repo}",
+                    "branch_created": branch_created,
+                    "committed_files": committed_files,
                 }
 
             if pr_response.status_code == 422:
@@ -5269,9 +5460,23 @@ class SequentialExecutor:
                     owner=owner,
                     repo=repo,
                     branch_name=branch_name,
-                    base_branch=default_branch,
+                    base_branch=resolved_base_branch,
                 )
                 if existing_pr:
+                    pr_number = existing_pr.get("number")
+                    if update_existing and isinstance(pr_number, int):
+                        patch_payload: dict[str, Any] = {}
+                        if str(existing_pr.get("title", "") or "") != pr_title:
+                            patch_payload["title"] = pr_title
+                        if str(existing_pr.get("body", "") or "") != pr_body:
+                            patch_payload["body"] = pr_body
+                        if patch_payload:
+                            update_response = await client.patch(
+                                f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}",
+                                headers=headers,
+                                json=patch_payload,
+                            )
+                            existing_pr = self._ensure_github_success(update_response)
                     return {
                         "pr_created": True,
                         "pr_url": existing_pr.get("html_url", ""),
@@ -5279,10 +5484,198 @@ class SequentialExecutor:
                         "branch_name": branch_name,
                         "repository": f"{owner}/{repo}",
                         "pr_reused": True,
+                        "branch_created": branch_created,
+                        "committed_files": committed_files,
                     }
 
             self._ensure_github_success(pr_response)
         raise ExecutionError("GitHub PR creation failed for unknown reason")
+
+    async def _ensure_github_branch(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        owner: str,
+        repo: str,
+        branch_name: str,
+        base_branch: str | None,
+    ) -> tuple[bool, str]:
+        resolved_base_branch = base_branch or await self._get_github_default_branch(
+            client=client,
+            headers=headers,
+            owner=owner,
+            repo=repo,
+        )
+        base_sha = await self._get_github_branch_sha(
+            client=client,
+            headers=headers,
+            owner=owner,
+            repo=repo,
+            branch_name=resolved_base_branch,
+        )
+        create_ref_response = await client.post(
+            f"https://api.github.com/repos/{owner}/{repo}/git/refs",
+            headers=headers,
+            json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+        )
+        if create_ref_response.status_code == 201:
+            return True, resolved_base_branch
+        if create_ref_response.status_code == 422:
+            await self._get_github_branch_sha(
+                client=client,
+                headers=headers,
+                owner=owner,
+                repo=repo,
+                branch_name=branch_name,
+            )
+            return False, resolved_base_branch
+        self._ensure_github_success(create_ref_response)
+        return False, resolved_base_branch
+
+    async def _get_github_default_branch(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        owner: str,
+        repo: str,
+    ) -> str:
+        response = await client.get(
+            f"https://api.github.com/repos/{owner}/{repo}",
+            headers=headers,
+        )
+        payload = self._ensure_github_success(response)
+        return str(payload.get("default_branch") or "main")
+
+    async def _get_github_branch_sha(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        owner: str,
+        repo: str,
+        branch_name: str,
+    ) -> str:
+        response = await client.get(
+            f"https://api.github.com/repos/{owner}/{repo}/git/ref/{quote(f'heads/{branch_name}', safe='')}",
+            headers=headers,
+        )
+        payload = self._ensure_github_success(response)
+        sha = (payload.get("object") or {}).get("sha") if isinstance(payload.get("object"), dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise ExecutionError("GitHub API returned empty base commit SHA for branch")
+        return sha
+
+    def _normalize_github_file_specs(self, *, action: dict[str, Any]) -> list[dict[str, str]]:
+        raw_files = action.get("files")
+        normalized: list[dict[str, str]] = []
+        if isinstance(raw_files, list):
+            for item in raw_files:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path", "") or "").strip()
+                content = item.get("content")
+                if not path or not isinstance(content, str):
+                    continue
+                spec = {"path": path, "content": content}
+                message = str(item.get("message", "") or "").strip()
+                if message:
+                    spec["message"] = message
+                normalized.append(spec)
+
+        if normalized:
+            return normalized
+
+        path = str(action.get("path", "") or "").strip()
+        content = action.get("content")
+        if path and isinstance(content, str):
+            spec = {"path": path, "content": content}
+            message = str(action.get("message", "") or action.get("commit_message", "") or "").strip()
+            if message:
+                spec["message"] = message
+            return [spec]
+        return []
+
+    async def _commit_github_files(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        owner: str,
+        repo: str,
+        branch_name: str,
+        file_specs: list[dict[str, str]],
+        default_commit_message: str,
+    ) -> list[dict[str, str]]:
+        committed_files: list[dict[str, str]] = []
+        for item in file_specs:
+            path = str(item.get("path", "") or "").strip()
+            content = str(item.get("content", ""))
+            if not path:
+                continue
+            file_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{quote(path, safe='')}"
+            existing_sha: str | None = None
+            operation = "created"
+            existing_response = await client.get(
+                file_url,
+                headers=headers,
+                params={"ref": branch_name},
+            )
+            if existing_response.status_code == 200:
+                existing_payload = self._ensure_github_success(existing_response)
+                raw_sha = existing_payload.get("sha")
+                if isinstance(raw_sha, str) and raw_sha:
+                    existing_sha = raw_sha
+                    operation = "updated"
+            elif existing_response.status_code != 404:
+                self._ensure_github_success(existing_response)
+
+            commit_payload: dict[str, Any] = {
+                "message": str(item.get("message") or default_commit_message),
+                "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                "branch": branch_name,
+            }
+            if existing_sha:
+                commit_payload["sha"] = existing_sha
+
+            put_response = await client.put(
+                file_url,
+                headers=headers,
+                json=commit_payload,
+            )
+            self._ensure_github_success(put_response)
+            committed_files.append({"path": path, "operation": operation})
+        return committed_files
+
+    def _summarize_github_checks(
+        self,
+        *,
+        status_payload: dict[str, Any],
+        check_runs: list[dict[str, str]],
+    ) -> str:
+        status_state = str(status_payload.get("state", "") or "").lower()
+        if status_state in {"failure", "error"}:
+            return "failure"
+        if status_state in {"pending"}:
+            return "pending"
+
+        has_pending = False
+        for check in check_runs:
+            status = str(check.get("status", "") or "").lower()
+            conclusion = str(check.get("conclusion", "") or "").lower()
+            if status != "completed":
+                has_pending = True
+                continue
+            if conclusion in {"failure", "timed_out", "action_required", "cancelled", "startup_failure"}:
+                return "failure"
+            if conclusion in {"", "null"}:
+                has_pending = True
+        if has_pending:
+            return "pending"
+        if status_state == "success" or check_runs:
+            return "success"
+        return "unknown"
 
     async def _find_existing_pull_request(
         self,
