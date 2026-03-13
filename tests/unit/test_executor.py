@@ -22,9 +22,11 @@ def _make_run(run_id: str = "run-1", status: str = "created", config: dict | Non
     run.status = status
     run.config = config or {}
     run.user_task = ""
+    run.workspace_id = run.config.get("workspace_id")
     run.started_at = None
     run.finished_at = None
     run.updated_at = None
+    run.blocked_reason = None
     return run
 
 
@@ -59,6 +61,8 @@ def _make_agent(
     policies: dict | None = None,
     max_tokens: int = 4096,
     tool_grants: list[str] | None = None,
+    provider_id: str | None = None,
+    permission_profile_id: str | None = None,
 ) -> MagicMock:
     from libs.domain.schemas import AgentSchema, ModelProfile
 
@@ -68,6 +72,8 @@ def _make_agent(
         model_profile=ModelProfile(model_name="gpt-4o-mini", temperature=0.3, max_tokens=max_tokens),
         policies=policies or {},
         tool_grants=tool_grants or [],
+        provider_id=provider_id,
+        permission_profile_id=permission_profile_id,
     )
 
 
@@ -1608,6 +1614,123 @@ def test_ensure_action_permission_raises_when_missing_grant() -> None:
 
     with pytest.raises(ExecutionError):
         executor._ensure_action_permission(agent, "github.repo.read")
+
+
+@pytest.mark.asyncio
+async def test_enforce_action_runtime_permissions_blocks_disallowed_network_domain() -> None:
+    from libs.permissions.enforcement import PolicyResult
+
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"workspace_id": "ws-1"})
+    step = _make_step()
+    agent = _make_agent(permission_profile_id="perm-1")
+
+    class FakeEnforcer:
+        def check_network(self, domain: str) -> PolicyResult:
+            return PolicyResult(allowed=False, reason=f"Domain '{domain}' not in allowed list")
+
+    with patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())):
+        with pytest.raises(ExecutionError, match="not in allowed list"):
+            await executor._enforce_action_runtime_permissions(
+                run=run,
+                step_model=step,
+                agent=agent,
+                action={"url": "https://evil.example/api"},
+                action_type="system.network.fetch",
+            )
+
+
+@pytest.mark.asyncio
+async def test_enforce_action_runtime_permissions_allows_preapproved_file_write() -> None:
+    from pathlib import Path
+
+    from libs.domain.enums import ApprovalStatus
+    from libs.permissions.enforcement import PolicyResult
+
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(config={"workspace_id": "ws-1"})
+    step = _make_step()
+    agent = _make_agent(permission_profile_id="perm-1")
+
+    class FakeEnforcer:
+        def check_file_write(self, path: str) -> PolicyResult:
+            return PolicyResult(allowed=True, requires_approval=True)
+
+    approval = MagicMock()
+    approval.id = "approval-1"
+    approval.status = ApprovalStatus.APPROVED
+    approval.request_payload = {
+        "approval_key": executor._build_action_approval_key(
+            action_type="system.file.write",
+            action={"path": "src/app.py", "content": "print('ok')"},
+        )
+    }
+
+    with (
+        patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
+        patch.object(executor, "_resolve_workspace_path", AsyncMock(return_value=Path("/tmp/workspace/src/app.py"))),
+        patch.object(executor, "_get_latest_matching_action_approval", AsyncMock(return_value=approval)),
+        patch("libs.engine.executor.ApprovalService.create_approval", new=AsyncMock()) as create_approval,
+    ):
+        await executor._enforce_action_runtime_permissions(
+            run=run,
+            step_model=step,
+            agent=agent,
+            action={"path": "src/app.py", "content": "print('ok')"},
+            action_type="system.file.write",
+        )
+
+    create_approval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_run_pauses_when_file_write_requires_approval(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    from pathlib import Path
+
+    from libs.permissions.enforcement import PolicyResult
+
+    run = _make_run(config={"workspace_id": "ws-1"})
+    run.user_task = "Обнови файл конфигурации"
+    step = _make_step(instruction="Обнови файл конфигурации")
+    agents = {
+        "developer": _make_agent(
+            tool_grants=["system.file_write"],
+            permission_profile_id="perm-1",
+        )
+    }
+    llm_service.complete = AsyncMock(
+        return_value=_make_llm_response(
+            '{"summary":"config updated","actions":[{"type":"system.file.write","path":"config/app.yml","content":"value: 1"}]}'
+        )
+    )
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    class FakeEnforcer:
+        def check_file_write(self, path: str) -> PolicyResult:
+            return PolicyResult(allowed=True, requires_approval=True)
+
+    approval = MagicMock()
+    approval.id = "approval-1"
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(executor, "_get_permission_enforcer", AsyncMock(return_value=FakeEnforcer())),
+        patch.object(executor, "_resolve_workspace_path", AsyncMock(return_value=Path("/tmp/workspace/config/app.yml"))),
+        patch.object(executor, "_get_latest_matching_action_approval", AsyncMock(return_value=None)),
+        patch("libs.engine.executor.ApprovalService.create_approval", new=AsyncMock(return_value=approval)) as create_approval,
+    ):
+        await executor.execute_run("run-1", agents)
+
+    assert run.status == RunStatus.PAUSED
+    assert step.status == StepStatus.PAUSED
+    assert run.blocked_reason == "Action 'system.file.write' requires approval"
+    create_approval.assert_awaited_once()
 
 
 def test_default_requested_artifact_filename_uses_step_title() -> None:

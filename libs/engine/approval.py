@@ -21,6 +21,10 @@ class ApprovalService:
         self,
         step_id: str,
         run_id: str,
+        *,
+        agent_id: str | None = None,
+        approval_type: str = "",
+        request_payload: dict | None = None,
         ttl_seconds: int = 86400,
     ) -> ApprovalModel:
         """Create a pending approval for a step."""
@@ -35,6 +39,9 @@ class ApprovalService:
             id=str(uuid.uuid4()),
             step_id=step_id,
             run_id=run_id,
+            agent_id=agent_id,
+            approval_type=approval_type,
+            request_payload=request_payload or {},
             status=ApprovalStatus.PENDING,
             expires_at=expires_at,
         )
