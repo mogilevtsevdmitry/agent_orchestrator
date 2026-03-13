@@ -246,6 +246,53 @@ class TestCreateRunOrchestration:
         assert second.status_code == 201
         assert first.json()["id"] == second.json()["id"]
 
+    async def test_create_run_planned_mode_uses_planner_output(
+        self,
+        api_client: AsyncClient,
+        db_session: AsyncSession,
+    ):
+        _override_db(db_session)
+        _override_config_with_examples()
+        await _seed_agent(db_session, "Frontend Developer")
+        await _seed_agent(db_session, "QA")
+
+        from apps.api.dependencies import get_llm_service
+
+        llm = AsyncMock()
+        llm.complete = AsyncMock(
+            return_value=SimpleNamespace(
+                content=(
+                    '```json\n{"pipeline_name":"delivery-plan","steps":['
+                    '{"agent_name":"Frontend Developer","title":"Implement UI","instruction":"Собери интерфейс запуска."},'
+                    '{"agent_name":"QA","title":"Validate flow","instruction":"Проверь пользовательский сценарий."}'
+                    "]}\n```"
+                )
+            )
+        )
+        app.dependency_overrides[get_llm_service] = lambda: llm
+
+        try:
+            resp = await api_client.post(
+                "/api/v1/runs",
+                json={"user_task": "Собери flow запуска и проверь его", "execution_mode": "planned"},
+            )
+        finally:
+            app.dependency_overrides.pop(get_llm_service, None)
+
+        assert resp.status_code == 201
+        run = await db_session.get(RunModel, resp.json()["id"])
+        assert run is not None
+        assert run.config["planning"]["generated"] is True
+        assert run.config["planning"]["pipeline_name"] == "delivery-plan"
+        assert run.config["pre_analysis"]["enabled"] is False
+
+        steps = (
+            await db_session.execute(select(StepModel).where(StepModel.run_id == run.id).order_by(StepModel.order.asc()))
+        ).scalars().all()
+        assert [step.agent_name for step in steps] == ["Frontend Developer", "QA"]
+        assert steps[0].input_data["planned_execution"] is True
+        assert steps[1].title == "Validate flow"
+
     async def test_create_run_with_explicit_governance_agent_stops_at_that_step(
         self,
         api_client: AsyncClient,

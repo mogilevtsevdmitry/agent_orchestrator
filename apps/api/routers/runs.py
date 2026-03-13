@@ -45,6 +45,8 @@ from libs.domain.enums import RunStatus, StepStatus
 from libs.domain.task_intent import allows_validation_without_implementation, classify_task_intent
 from libs.domain.tenancy import TenantContext
 from libs.github.service import GitHubConnectionService
+from libs.planner.service import PlannerService
+from libs.planner.validator import PipelineValidationError
 from libs.providers.service import ProviderService
 from libs.registry.service import AgentRegistryService
 from libs.runtime.llm_models import LLMMessage
@@ -101,6 +103,7 @@ def _step_response(s: StepModel) -> StepResponse:
 async def create_run(
     body: CreateRunRequest,
     db: AsyncSession = Depends(get_db),
+    llm: LLMService = Depends(get_llm_service),
     dispatcher: Callable[[str], None] = Depends(get_run_dispatcher),
     tenant_context: TenantContext | None = Depends(get_tenant_context),
 ) -> RunResponse:
@@ -132,8 +135,8 @@ async def create_run(
         raise HTTPException(status_code=400, detail="No enabled agents available in database")
 
     execution_mode = _resolve_execution_mode(body=body, requested_agent=requested_agent)
-    required_pre_analysis = _required_pre_analysis_agents(agent_name) if execution_mode != "direct" else []
-    if execution_mode != "direct":
+    required_pre_analysis = _required_pre_analysis_agents(agent_name) if execution_mode == "auto" else []
+    if execution_mode == "auto":
         missing_pre_analysis = [name for name in required_pre_analysis if name not in agents_map]
         if missing_pre_analysis:
             raise HTTPException(
@@ -169,6 +172,26 @@ async def create_run(
     if allows_validation_without_implementation(body.user_task):
         run_config.setdefault("allow_validation_without_implementation", True)
 
+    planning_meta: dict[str, object] = {
+        "mode": execution_mode,
+        "generated": False,
+    }
+
+    if execution_mode == "planned":
+        planned_steps, planning_meta = await _build_planned_run_steps(
+            user_task=effective_user_task,
+            agents=agents_map,
+            execution_context=execution_context,
+            llm=llm,
+        )
+    else:
+        planned_steps = _build_run_steps(
+            user_task=effective_user_task,
+            target_agent=agent_name,
+            execution_context=execution_context,
+            execution_mode=execution_mode,
+        )
+
     run = RunModel(
         id=run_id,
         user_task=effective_user_task,
@@ -178,23 +201,17 @@ async def create_run(
             **run_config,
             "display_title": _derive_run_display_title(body.user_task, body.input_files),
             "pre_analysis": {
-                "enabled": execution_mode != "direct",
+                "enabled": execution_mode == "auto",
                 "required_agents": list(required_pre_analysis),
                 "selected_execution_agent": agent_name,
                 "requested_agent": requested_agent,
             },
+            "planning": planning_meta,
             **execution_context,
         },
         workspace_id=effective_workspace_id,
     )
     db.add(run)
-
-    planned_steps = _build_run_steps(
-        user_task=effective_user_task,
-        target_agent=agent_name,
-        execution_context=execution_context,
-        execution_mode=execution_mode,
-    )
     for order, planned_step in enumerate(planned_steps):
         step = StepModel(
             id=step_id if order == 0 else str(uuid.uuid4()),
@@ -492,6 +509,8 @@ def _required_pre_analysis_agents(target_agent: str) -> list[str]:
 
 def _resolve_execution_mode(*, body: CreateRunRequest, requested_agent: str | None) -> str:
     mode = str(body.execution_mode or "auto").strip().lower()
+    if mode == "planned":
+        return "planned"
     if mode != "direct":
         return "auto"
     if not requested_agent:
@@ -541,6 +560,59 @@ def _build_run_steps(
         )
 
     return steps
+
+
+async def _build_planned_run_steps(
+    *,
+    user_task: str,
+    agents: dict[str, object],
+    execution_context: dict[str, object] | None,
+    llm: LLMService,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    planner = PlannerService(llm)
+    try:
+        plan = await planner.plan(user_task, agents)  # type: ignore[arg-type]
+    except PipelineValidationError as exc:
+        raise HTTPException(status_code=400, detail={"planner_errors": exc.errors}) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to build planned run: {exc}") from exc
+
+    steps_raw = plan.get("steps", [])
+    planned_steps: list[dict[str, object]] = []
+    base_context = execution_context or {}
+    for index, item in enumerate(steps_raw):
+        if not isinstance(item, dict):
+            continue
+        agent_name = str(item.get("agent_name", "")).strip()
+        instruction = str(item.get("instruction", "")).strip()
+        if not agent_name or not instruction:
+            continue
+        input_data = item.get("input_data") if isinstance(item.get("input_data"), dict) else {}
+        planned_steps.append(
+            {
+                "agent_name": agent_name,
+                "title": str(item.get("title") or f"Planned Step {index + 1}").strip(),
+                "instruction": instruction,
+                "input_data": {
+                    "phase": "execution",
+                    "source_task": user_task,
+                    "planned_execution": True,
+                    **base_context,
+                    **input_data,
+                },
+            }
+        )
+
+    if not planned_steps:
+        raise HTTPException(status_code=400, detail="Planner returned no executable steps")
+
+    planning_meta = {
+        "mode": "planned",
+        "generated": True,
+        "pipeline_name": str(plan.get("pipeline_name", "")).strip(),
+        "step_count": len(planned_steps),
+    }
+    return planned_steps, planning_meta
 
 
 def _pre_analysis_step_title(agent_name: str) -> str:

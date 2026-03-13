@@ -36,7 +36,7 @@ class RunProjectSource(BaseModel):
 class CreateRunRequest(BaseModel):
     user_task: str = Field("", description="Task description")
     agent: str | None = Field(None, description="Agent name to use")
-    execution_mode: Literal["auto", "direct"] = Field("auto", description="Execution mode for selected agent")
+    execution_mode: Literal["auto", "direct", "planned"] = Field("auto", description="Execution mode for selected agent")
     workspace_id: str | None = Field(None, description="Workspace ID for project-scoped runs")
     idempotency_key: str | None = Field(
         None,
