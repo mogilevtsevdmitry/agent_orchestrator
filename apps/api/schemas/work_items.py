@@ -71,6 +71,12 @@ class WorkItemOrchestrationSummaryResponse(BaseModel):
     runnable_leaf_items: int
     blocked_leaf_items: int
     linked_runs: int
+    active_runs: int = 0
+    concurrency_limit: int = 0
+    permission_profile_id: str | None = None
+    quality_gates_required: bool = False
+    auto_replan_enabled: bool = False
+    replan_work_item_id: str | None = None
     work_item_statuses: dict[str, int] = {}
     run_statuses: dict[str, int] = {}
 
@@ -96,6 +102,9 @@ class OrchestrateWorkItemResponse(BaseModel):
     root_work_item_id: str
     aggregate_status: str
     runnable_leaf_items: int
+    active_runs: int = 0
+    concurrency_limit: int = 0
+    replan_work_item_id: str | None = None
     spawned_runs: list[WorkItemSpawnedRunResponse] = []
     synced_items: int = 0
 

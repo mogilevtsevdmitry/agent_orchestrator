@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from libs.domain.db.models import RunModel, WorkItemModel, WorkspaceModel
+from libs.domain.db.models import PermissionProfileModel, RunModel, WorkItemModel, WorkspaceModel
 from libs.registry.service import AgentRegistryService
 
 
@@ -284,3 +284,123 @@ class TestWorkItemApi:
         assert len(second["spawned_runs"]) == 1
         assert second["spawned_runs"][0]["work_item_id"] == task_b_id
         assert second["spawned_runs"][0]["parent_run_id"] == root_run_id
+
+    async def test_orchestration_enforces_concurrency_quality_gates_and_auto_replan(self, api_client, db_session):
+        _override_db(db_session)
+        workspace_id = await _seed_workspace(db_session, "ws-5")
+        root_run_id, _, _ = await _seed_run_tree(db_session, workspace_id)
+        await _seed_agent(db_session, "Frontend Developer")
+        permission_profile_id = str(uuid.uuid4())
+        db_session.add(
+            PermissionProfileModel(
+                id=permission_profile_id,
+                name="Sub-run Strict",
+                slug=f"sub-run-strict-{uuid.uuid4().hex[:6]}",
+                file_read_scope="workspace_only",
+                file_write_scope="allowed_dirs",
+                allowed_directories_json=[],
+                network_access_mode="whitelist_only",
+                allowed_domains_json=["api.github.com"],
+                shell_access=False,
+                tool_access_mode="none",
+                allowed_tools_json=[],
+                requires_approval_for_write=True,
+                requires_approval_for_network=True,
+                enabled=True,
+            )
+        )
+        root_item_id = str(uuid.uuid4())
+        task_a_id = str(uuid.uuid4())
+        task_b_id = str(uuid.uuid4())
+        task_c_id = str(uuid.uuid4())
+        external_run_id = str(uuid.uuid4())
+        db_session.add(
+            WorkItemModel(
+                id=root_item_id,
+                workspace_id=workspace_id,
+                root_work_item_id=root_item_id,
+                run_id=root_run_id,
+                title="Program",
+                kind="program",
+                status="pending",
+                metadata_json={
+                    "orchestration": {
+                        "execution_mode": "direct",
+                        "agent": "Frontend Developer",
+                        "concurrency_limit": 1,
+                        "permission_profile_id": permission_profile_id,
+                        "quality_gates": {"enabled": True, "min_output_chars": 10},
+                        "auto_replan_on_failed": True,
+                    }
+                },
+            )
+        )
+        for item_id, title in ((task_a_id, "Task A"), (task_b_id, "Task B")):
+            db_session.add(
+                WorkItemModel(
+                    id=item_id,
+                    workspace_id=workspace_id,
+                    parent_work_item_id=root_item_id,
+                    root_work_item_id=root_item_id,
+                    title=title,
+                    kind="task",
+                    status="pending",
+                )
+            )
+        db_session.add(
+            WorkItemModel(
+                id=task_c_id,
+                workspace_id=workspace_id,
+                parent_work_item_id=root_item_id,
+                root_work_item_id=root_item_id,
+                title="Externally linked run",
+                kind="task",
+                status="pending",
+                run_id=external_run_id,
+            )
+        )
+        db_session.add(
+            RunModel(
+                id=external_run_id,
+                user_task="External",
+                status="completed",
+                workspace_id=workspace_id,
+                root_run_id=external_run_id,
+                config={},
+            )
+        )
+        await db_session.commit()
+
+        first = await api_client.post(f"/api/v1/work-items/{root_item_id}/orchestrate", json={})
+        assert first.status_code == 200
+        first_data = first.json()
+        assert first_data["concurrency_limit"] == 1
+        assert first_data["active_runs"] == 1
+        assert len(first_data["spawned_runs"]) == 1
+        spawned_run_id = first_data["spawned_runs"][0]["run_id"]
+
+        spawned_run = await db_session.get(RunModel, spawned_run_id)
+        assert spawned_run is not None
+        assert spawned_run.config["permission_profile_id"] == permission_profile_id
+        assert spawned_run.config["quality_gates"]["enabled"] is True
+
+        summary = await api_client.get(f"/api/v1/work-items/{root_item_id}/orchestration")
+        assert summary.status_code == 200
+        summary_data = summary.json()
+        assert summary_data["quality_gates_required"] is True
+        assert summary_data["permission_profile_id"] == permission_profile_id
+        assert summary_data["work_item_statuses"]["blocked"] >= 1
+
+        spawned_run.status = "failed"
+        await db_session.commit()
+
+        sync = await api_client.post(f"/api/v1/work-items/{root_item_id}/sync-status")
+        assert sync.status_code == 200
+        sync_data = sync.json()
+        assert sync_data["auto_replan_enabled"] is True
+        assert sync_data["replan_work_item_id"] is not None
+
+        replan_item = await db_session.get(WorkItemModel, sync_data["replan_work_item_id"])
+        assert replan_item is not None
+        assert replan_item.kind == "replan"
+        assert replan_item.status == "ready"

@@ -133,7 +133,10 @@ class RuntimeActionPolicyGate:
         if workspace is None:
             return None
 
-        profile_id = str(getattr(agent, "permission_profile_id", "") or "").strip()
+        config = run.config if isinstance(getattr(run, "config", None), dict) else {}
+        profile_id = str(config.get("permission_profile_id", "") or "").strip()
+        if not profile_id:
+            profile_id = str(getattr(agent, "permission_profile_id", "") or "").strip()
         if not profile_id:
             profile_id = str(getattr(workspace, "default_permission_profile_id", "") or "").strip()
         if not profile_id:

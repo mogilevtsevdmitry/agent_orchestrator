@@ -23,7 +23,7 @@ from apps.api.schemas.work_items import (
     WorkItemTreeResponse,
     WorkItemTreeSummaryResponse,
 )
-from libs.domain.db.models import RunModel, WorkItemModel
+from libs.domain.db.models import PermissionProfileModel, RunModel, WorkItemModel
 from libs.domain.tenancy import TenantContext
 from libs.runtime.llm_service import LLMService
 
@@ -129,6 +129,39 @@ def _map_run_status_to_work_item_status(run_status: str) -> str:
     return mapping.get(run_status, "pending")
 
 
+def _active_run_statuses() -> set[str]:
+    return {"created", "planning", "ready", "running", "paused", "needs_clarification"}
+
+
+def _orchestration_policy(item: WorkItemModel) -> dict[str, object]:
+    metadata = item.metadata_json if isinstance(item.metadata_json, dict) else {}
+    policy = metadata.get("orchestration")
+    return dict(policy) if isinstance(policy, dict) else {}
+
+
+def _policy_concurrency_limit(policy: dict[str, object]) -> int:
+    raw = policy.get("concurrency_limit", 1)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 1
+    return max(value, 1)
+
+
+def _policy_requires_quality_gates(policy: dict[str, object]) -> bool:
+    gates = policy.get("quality_gates")
+    return bool(isinstance(gates, dict) and gates.get("enabled", True))
+
+
+def _policy_permission_profile_id(policy: dict[str, object]) -> str | None:
+    raw = str(policy.get("permission_profile_id", "") or "").strip()
+    return raw or None
+
+
+def _policy_auto_replan_enabled(policy: dict[str, object]) -> bool:
+    return bool(policy.get("auto_replan_on_blocked") or policy.get("auto_replan_on_failed"))
+
+
 def _combine_work_item_status(statuses: list[str], fallback: str) -> str:
     if not statuses:
         return fallback
@@ -159,6 +192,7 @@ async def _sync_work_item_subtree_status(
     children_by_parent: dict[str, list[WorkItemModel]] = {}
     run_ids = [item.run_id for item in items if item.run_id]
     runs_by_id: dict[str, RunModel] = {}
+    policy = _orchestration_policy(root_item)
     if run_ids:
         runs = (
             await db.execute(select(RunModel).where(RunModel.id.in_(run_ids)))
@@ -175,7 +209,11 @@ async def _sync_work_item_subtree_status(
         child_statuses = [visit(child) for child in children_by_parent.get(item.id, [])]
         statuses = list(child_statuses)
         if item.run_id and item.run_id in runs_by_id:
-            statuses.append(_map_run_status_to_work_item_status(str(runs_by_id[item.run_id].status)))
+            linked_run = runs_by_id[item.run_id]
+            run_status = _map_run_status_to_work_item_status(str(linked_run.status))
+            if _policy_requires_quality_gates(policy) and not _run_has_quality_gates(linked_run):
+                run_status = "blocked"
+            statuses.append(run_status)
         new_status = _combine_work_item_status(statuses, item.status)
         if new_status != item.status:
             item.status = new_status
@@ -196,10 +234,17 @@ async def _build_orchestration_summary(
     work_item_statuses: dict[str, int] = {}
     leaf_items = 0
     linked_runs = 0
+    active_runs = 0
     blocked_leaf_items = 0
     runnable_leaf_items = 0
     run_statuses: dict[str, int] = {}
     items_by_id = {item.id: item for item in items}
+    policy = _orchestration_policy(root_item)
+    concurrency_limit = _policy_concurrency_limit(policy)
+    permission_profile_id = _policy_permission_profile_id(policy)
+    quality_gates_required = _policy_requires_quality_gates(policy)
+    auto_replan_enabled = _policy_auto_replan_enabled(policy)
+    replan_work_item_id = None
 
     run_ids = [item.run_id for item in items if item.run_id]
     runs_by_id: dict[str, RunModel] = {}
@@ -217,6 +262,10 @@ async def _build_orchestration_summary(
             linked_runs += 1
             run_status = str(runs_by_id[item.run_id].status)
             run_statuses[run_status] = run_statuses.get(run_status, 0) + 1
+            if item.id != root_item.id and run_status in _active_run_statuses():
+                active_runs += 1
+        if item.kind == "replan" and item.status not in {"completed", "cancelled"}:
+            replan_work_item_id = item.id
 
     def deps_satisfied(item: WorkItemModel) -> bool:
         depends_on = item.depends_on_json if isinstance(item.depends_on_json, list) else []
@@ -249,6 +298,12 @@ async def _build_orchestration_summary(
         runnable_leaf_items=runnable_leaf_items,
         blocked_leaf_items=blocked_leaf_items,
         linked_runs=linked_runs,
+        active_runs=active_runs,
+        concurrency_limit=concurrency_limit,
+        permission_profile_id=permission_profile_id,
+        quality_gates_required=quality_gates_required,
+        auto_replan_enabled=auto_replan_enabled,
+        replan_work_item_id=replan_work_item_id,
         work_item_statuses=work_item_statuses,
         run_statuses=run_statuses,
     )
@@ -268,6 +323,96 @@ def _nearest_parent_run_id(
             return parent.run_id
         current = parent.parent_work_item_id
     return None
+
+
+def _run_has_quality_gates(run: RunModel) -> bool:
+    config = run.config if isinstance(run.config, dict) else {}
+    gates = config.get("quality_gates")
+    return bool(isinstance(gates, dict) and gates.get("enabled", True))
+
+
+def _find_open_replan_item(items: list[WorkItemModel]) -> WorkItemModel | None:
+    for item in items:
+        if item.kind == "replan" and item.status not in {"completed", "cancelled"}:
+            return item
+    return None
+
+
+async def _ensure_permission_profile_exists(
+    *,
+    profile_id: str | None,
+    db: AsyncSession,
+) -> None:
+    if not profile_id:
+        return
+    result = await db.execute(
+        select(PermissionProfileModel).where(PermissionProfileModel.id == profile_id)
+    )
+    profile = result.scalar_one_or_none()
+    if not profile or not bool(getattr(profile, "enabled", True)):
+        raise HTTPException(status_code=400, detail="Configured orchestration permission profile is not available")
+
+
+async def _ensure_replan_work_item(
+    *,
+    root_item: WorkItemModel,
+    items: list[WorkItemModel],
+    db: AsyncSession,
+) -> WorkItemModel | None:
+    policy = _orchestration_policy(root_item)
+    auto_on_blocked = bool(policy.get("auto_replan_on_blocked"))
+    auto_on_failed = bool(policy.get("auto_replan_on_failed"))
+    failing_items = [item for item in items if item.status in {"failed", "blocked"} and item.id != root_item.id]
+    if not failing_items:
+        return None
+    if not auto_on_blocked and any(item.status == "blocked" for item in failing_items) and not any(
+        item.status == "failed" for item in failing_items
+    ):
+        return None
+    if not auto_on_failed and any(item.status == "failed" for item in failing_items):
+        return None
+
+    existing = _find_open_replan_item(items)
+    affected = [item.id for item in failing_items]
+    summary = ", ".join(item.title for item in failing_items[:3])
+    description = (
+        "Auto-generated replan task because subtree contains blocked/failed items.\n\n"
+        f"Affected items: {summary}"
+    )
+    if existing:
+        metadata = existing.metadata_json if isinstance(existing.metadata_json, dict) else {}
+        metadata["replan_for"] = affected
+        existing.metadata_json = metadata
+        if existing.status in {"completed", "cancelled"}:
+            existing.status = "ready"
+        return existing
+
+    item_id = str(uuid.uuid4())
+    replan_item = WorkItemModel(
+        id=item_id,
+        workspace_id=root_item.workspace_id,
+        parent_work_item_id=root_item.id,
+        root_work_item_id=root_item.root_work_item_id or root_item.id,
+        title=f"Replan: {root_item.title}",
+        description=description,
+        kind="replan",
+        status="ready",
+        metadata_json={
+            "auto_generated": True,
+            "replan_for": affected,
+            "orchestration": {
+                "execution_mode": str(policy.get("replan_execution_mode") or policy.get("execution_mode") or "planned"),
+                "agent": policy.get("replan_agent") or policy.get("agent"),
+                "concurrency_limit": 1,
+                "permission_profile_id": policy.get("permission_profile_id"),
+                "quality_gates": policy.get("quality_gates", {}),
+            },
+        },
+    )
+    db.add(replan_item)
+    await db.flush()
+    items.append(replan_item)
+    return replan_item
 
 
 @router.post("", response_model=WorkItemResponse, status_code=201)
@@ -424,7 +569,8 @@ async def get_work_item_orchestration(
     item = await _get_work_item_or_404(work_item_id, db, tenant_context)
     items = await _load_work_item_subtree(item, db, tenant_context)
     aggregate_status, updated = await _sync_work_item_subtree_status(root_item=item, items=items, db=db)
-    if updated:
+    replan_item = await _ensure_replan_work_item(root_item=item, items=items, db=db)
+    if updated or replan_item is not None:
         await db.commit()
         await db.refresh(item)
     summary = await _build_orchestration_summary(root_item=item, items=items, db=db)
@@ -441,6 +587,7 @@ async def sync_work_item_status(
     item = await _get_work_item_or_404(work_item_id, db, tenant_context)
     items = await _load_work_item_subtree(item, db, tenant_context)
     aggregate_status, _ = await _sync_work_item_subtree_status(root_item=item, items=items, db=db)
+    await _ensure_replan_work_item(root_item=item, items=items, db=db)
     await db.commit()
     await db.refresh(item)
     summary = await _build_orchestration_summary(root_item=item, items=items, db=db)
@@ -469,6 +616,10 @@ async def orchestrate_work_item(
     execution_mode = str(body.execution_mode or orchestration.get("execution_mode") or "direct")
     requested_agent = body.agent or orchestration.get("agent")
     default_run_config = orchestration.get("run_config", {}) if isinstance(orchestration, dict) else {}
+    permission_profile_id = _policy_permission_profile_id(orchestration)
+    concurrency_limit = _policy_concurrency_limit(orchestration)
+    quality_gates = orchestration.get("quality_gates", {}) if isinstance(orchestration.get("quality_gates"), dict) else {}
+    await _ensure_permission_profile_exists(profile_id=permission_profile_id, db=db)
     dispatch_impl = dispatcher if body.dispatch_runs else (lambda _run_id: None)
 
     def deps_satisfied(entry: WorkItemModel) -> bool:
@@ -479,18 +630,34 @@ async def orchestrate_work_item(
                 return False
         return True
 
+    aggregate_status, updated = await _sync_work_item_subtree_status(root_item=item, items=items, db=db)
+    replan_item = await _ensure_replan_work_item(root_item=item, items=items, db=db)
+    if replan_item and replan_item.id not in items_by_id:
+        items_by_id[replan_item.id] = replan_item
+        children_by_parent.setdefault(item.id, []).append(replan_item)
+
     leaves = [
         entry
         for entry in items
         if (not body.leaf_only or not children_by_parent.get(entry.id))
     ]
+    run_ids = [entry.run_id for entry in items if entry.id != item.id and entry.run_id]
+    active_runs = 0
+    if run_ids:
+        runs = (await db.execute(select(RunModel).where(RunModel.id.in_(run_ids)))).scalars().all()
+        active_runs = sum(
+            1
+            for run in runs
+            if str(run.status) in _active_run_statuses()
+        )
+    available_slots = max(concurrency_limit - active_runs, 0)
     runnable = [
         entry
         for entry in leaves
         if not entry.run_id
         and entry.status in {"pending", "ready"}
         and deps_satisfied(entry)
-    ][: max(int(body.max_runs), 0)]
+    ][: min(max(int(body.max_runs), 0), available_slots if available_slots > 0 else 0)]
 
     spawned_runs: list[WorkItemSpawnedRunResponse] = []
     for entry in runnable:
@@ -511,6 +678,8 @@ async def orchestrate_work_item(
                     "work_item_id": entry.id,
                     "work_item_root_id": item.id,
                     "orchestrated": True,
+                    "permission_profile_id": permission_profile_id,
+                    "quality_gates": quality_gates,
                 },
             ),
             db=db,
@@ -539,6 +708,9 @@ async def orchestrate_work_item(
         root_work_item_id=item.id,
         aggregate_status=aggregate_status,
         runnable_leaf_items=summary.runnable_leaf_items,
+        active_runs=summary.active_runs,
+        concurrency_limit=summary.concurrency_limit,
+        replan_work_item_id=summary.replan_work_item_id,
         spawned_runs=spawned_runs,
         synced_items=updated,
     )
