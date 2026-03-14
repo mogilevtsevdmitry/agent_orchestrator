@@ -159,7 +159,22 @@ def _policy_permission_profile_id(policy: dict[str, object]) -> str | None:
 
 
 def _policy_auto_replan_enabled(policy: dict[str, object]) -> bool:
-    return bool(policy.get("auto_replan_on_blocked") or policy.get("auto_replan_on_failed"))
+    return bool(
+        policy.get("auto_replan_on_blocked")
+        or policy.get("auto_replan_on_failed")
+        or _policy_on_bucket_starvation(policy) == "replan"
+        or _policy_on_approval_rejected(policy) == "replan"
+    )
+
+
+def _policy_on_bucket_starvation(policy: dict[str, object]) -> str:
+    val = str(policy.get("on_bucket_starvation", "wait") or "wait").strip().lower()
+    return val if val in {"wait", "fail", "replan"} else "wait"
+
+
+def _policy_on_approval_rejected(policy: dict[str, object]) -> str:
+    val = str(policy.get("on_approval_rejected", "block") or "block").strip().lower()
+    return val if val in {"block", "fail", "replan"} else "block"
 
 
 def _policy_queue_name(policy: dict[str, object]) -> str:
@@ -374,6 +389,30 @@ async def _ensure_permission_profile_exists(
         raise HTTPException(status_code=400, detail="Configured orchestration permission profile is not available")
 
 
+async def _has_policy_driven_replan_trigger(
+    failing_items: list[WorkItemModel],
+    db: AsyncSession,
+) -> tuple[bool, list[str]]:
+    """Check if any failing run has __starvation_replan__ or __rejection_replan__ flags.
+
+    Returns (should_replan, list_of_trigger_reasons).
+    """
+    run_ids = [item.run_id for item in failing_items if item.run_id]
+    if not run_ids:
+        return False, []
+    runs = (
+        await db.execute(select(RunModel).where(RunModel.id.in_(run_ids)))
+    ).scalars().all()
+    triggers: list[str] = []
+    for run in runs:
+        config = run.config if isinstance(run.config, dict) else {}
+        if config.get("__starvation_replan__"):
+            triggers.append("bucket_starvation")
+        if config.get("__rejection_replan__"):
+            triggers.append("approval_rejected")
+    return bool(triggers), triggers
+
+
 async def _ensure_replan_work_item(
     *,
     root_item: WorkItemModel,
@@ -386,27 +425,58 @@ async def _ensure_replan_work_item(
     failing_items = [item for item in items if item.status in {"failed", "blocked"} and item.id != root_item.id]
     if not failing_items:
         return None
-    if not auto_on_blocked and any(item.status == "blocked" for item in failing_items) and not any(
-        item.status == "failed" for item in failing_items
-    ):
-        return None
-    if not auto_on_failed and any(item.status == "failed" for item in failing_items):
-        return None
+
+    # Check for policy-driven replan triggers (starvation / rejection)
+    policy_driven, trigger_reasons = await _has_policy_driven_replan_trigger(failing_items, db)
+
+    if not policy_driven:
+        # Fall back to standard auto_replan checks
+        has_blocked = any(item.status == "blocked" for item in failing_items)
+        has_failed = any(item.status == "failed" for item in failing_items)
+        if has_blocked and not has_failed and not auto_on_blocked:
+            return None
+        if has_failed and not auto_on_failed:
+            return None
 
     existing = _find_open_replan_item(items)
     affected = [item.id for item in failing_items]
     summary = ", ".join(item.title for item in failing_items[:3])
-    description = (
-        "Auto-generated replan task because subtree contains blocked/failed items.\n\n"
-        f"Affected items: {summary}"
-    )
+
+    if policy_driven:
+        trigger_str = ", ".join(sorted(set(trigger_reasons)))
+        description = (
+            f"Policy-driven replan triggered by: {trigger_str}.\n\n"
+            f"Affected items: {summary}"
+        )
+    else:
+        description = (
+            "Auto-generated replan task because subtree contains blocked/failed items.\n\n"
+            f"Affected items: {summary}"
+        )
+
     if existing:
         metadata = existing.metadata_json if isinstance(existing.metadata_json, dict) else {}
         metadata["replan_for"] = affected
+        if policy_driven:
+            metadata["replan_trigger"] = sorted(set(trigger_reasons))
         existing.metadata_json = metadata
         if existing.status in {"completed", "cancelled"}:
             existing.status = "ready"
         return existing
+
+    replan_metadata: dict[str, object] = {
+        "auto_generated": True,
+        "replan_for": affected,
+        "orchestration": {
+            "execution_mode": str(policy.get("replan_execution_mode") or policy.get("execution_mode") or "planned"),
+            "agent": policy.get("replan_agent") or policy.get("agent"),
+            "concurrency_limit": 1,
+            "permission_profile_id": policy.get("permission_profile_id"),
+            "quality_gates": policy.get("quality_gates", {}),
+        },
+    }
+    if policy_driven:
+        replan_metadata["replan_trigger"] = sorted(set(trigger_reasons))
 
     item_id = str(uuid.uuid4())
     replan_item = WorkItemModel(
@@ -418,17 +488,7 @@ async def _ensure_replan_work_item(
         description=description,
         kind="replan",
         status="ready",
-        metadata_json={
-            "auto_generated": True,
-            "replan_for": affected,
-            "orchestration": {
-                "execution_mode": str(policy.get("replan_execution_mode") or policy.get("execution_mode") or "planned"),
-                "agent": policy.get("replan_agent") or policy.get("agent"),
-                "concurrency_limit": 1,
-                "permission_profile_id": policy.get("permission_profile_id"),
-                "quality_gates": policy.get("quality_gates", {}),
-            },
-        },
+        metadata_json=replan_metadata,
     )
     db.add(replan_item)
     await db.flush()
@@ -647,6 +707,9 @@ async def orchestrate_work_item(
         "requeue_delay_seconds": _policy_positive_int(orchestration, "requeue_delay_seconds", 5, 1),
         "lease_ttl_seconds": _policy_positive_int(orchestration, "lease_ttl_seconds", 900, 30),
         "auto_resume_on_approval": _policy_auto_resume_on_approval(orchestration),
+        "max_bucket_retries": _policy_positive_int(orchestration, "max_bucket_retries", 20, 1),
+        "on_bucket_starvation": _policy_on_bucket_starvation(orchestration),
+        "on_approval_rejected": _policy_on_approval_rejected(orchestration),
     }
     await _ensure_permission_profile_exists(profile_id=permission_profile_id, db=db)
     dispatch_impl = dispatcher if body.dispatch_runs else (lambda _run_id: None)

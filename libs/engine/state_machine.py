@@ -18,7 +18,7 @@ _RUN_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
         RunStatus.NEEDS_CLARIFICATION,
         RunStatus.CANCELLED,
     },
-    RunStatus.PAUSED: {RunStatus.RUNNING, RunStatus.CANCELLED},
+    RunStatus.PAUSED: {RunStatus.RUNNING, RunStatus.CANCELLED, RunStatus.FAILED},
     RunStatus.NEEDS_CLARIFICATION: {RunStatus.RUNNING, RunStatus.CANCELLED},
     RunStatus.FAILED: {RunStatus.READY},  # replay as new run via retry
     RunStatus.COMPLETED: set(),

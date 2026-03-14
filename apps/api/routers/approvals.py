@@ -57,6 +57,7 @@ async def reject(
     approval = await svc.reject(approval_id, reviewer=body.reviewer, reason=body.comment)
     if not approval:
         raise HTTPException(status_code=404, detail="Approval not found")
+    await _handle_rejection_policy(approval=approval, db=db)
     await db.commit()
     return _to_response(approval)
 
@@ -72,6 +73,28 @@ def _to_response(a: ApprovalModel) -> ApprovalResponse:
         decided_at=a.decided_at,
         expires_at=a.expires_at,
     )
+
+
+async def _handle_rejection_policy(
+    *,
+    approval: ApprovalModel,
+    db: AsyncSession,
+) -> None:
+    """On rejection, check on_approval_rejected policy to fail/replan the run."""
+    run = await db.get(RunModel, approval.run_id)
+    if run is None or str(run.status) != RunStatus.PAUSED:
+        return
+    config = run.config if isinstance(run.config, dict) else {}
+    policy = resolve_run_queue_policy(config)
+    if policy.on_approval_rejected not in ("fail", "replan"):
+        return
+    run.status = RunStatus.FAILED
+    reason = approval.comment or "no reason provided"
+    run.error = f"approval_rejected: {reason}"[:2000]
+    run.blocked_reason = None
+    if policy.on_approval_rejected == "replan":
+        run.config = {**config, "__rejection_replan__": True}
+    await db.flush()
 
 
 async def _auto_resume_run_after_approval(

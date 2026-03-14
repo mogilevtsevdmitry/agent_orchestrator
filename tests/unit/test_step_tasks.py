@@ -164,6 +164,7 @@ async def test_execute_run_helper_requeues_graph_follow_up(db_session, monkeypat
     monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
     monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", acquire)
     monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.release", release)
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.reset_starvation_counter", AsyncMock())
     monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
 
     result = await step_tasks._execute_run("run-graph")
@@ -208,6 +209,7 @@ async def test_execute_run_defers_when_bucket_limit_is_reached(db_session, monke
     monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"))
     monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
     monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", AsyncMock(return_value=False))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.increment_starvation_counter", AsyncMock(return_value=1))
     monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
 
     release = AsyncMock()
@@ -230,3 +232,152 @@ async def test_execute_run_defers_when_bucket_limit_is_reached(db_session, monke
     dispatch.assert_called_once_with("run-bucket", queue_name="high", countdown=9)
     executor.assert_not_called()
     release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bucket_starvation_fails_run_on_policy_fail(db_session, monkeypatch):
+    """When on_bucket_starvation='fail' and retries exhausted, run transitions to failed."""
+    run = RunModel(
+        id="run-starve-fail",
+        user_task="Task",
+        status=RunStatus.READY,
+        config={
+            "queue_policy": {
+                "queue": "default",
+                "bucket": "b-1",
+                "concurrency_limit": 1,
+                "max_bucket_retries": 3,
+                "on_bucket_starvation": "fail",
+            }
+        },
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    class SessionContext:
+        def __init__(self, session):
+            self._session = session
+
+        async def __aenter__(self):
+            return self._session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"))
+    monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", AsyncMock(return_value=False))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.increment_starvation_counter", AsyncMock(return_value=3))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.reset_starvation_counter", AsyncMock())
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
+
+    dispatch = Mock()
+    monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
+
+    result = await step_tasks._execute_run("run-starve-fail")
+
+    assert result["status"] == "failed"
+    assert result["bucket_starvation"] is True
+    dispatch.assert_not_called()
+
+    await db_session.refresh(run)
+    assert str(run.status) == "failed"
+    assert "bucket_starvation" in (run.error or "")
+
+
+@pytest.mark.asyncio
+async def test_bucket_starvation_replan_sets_flag_in_config(db_session, monkeypatch):
+    """When on_bucket_starvation='replan', __starvation_replan__ flag is set in config."""
+    run = RunModel(
+        id="run-starve-replan",
+        user_task="Task",
+        status=RunStatus.READY,
+        config={
+            "queue_policy": {
+                "queue": "default",
+                "bucket": "b-2",
+                "concurrency_limit": 1,
+                "max_bucket_retries": 5,
+                "on_bucket_starvation": "replan",
+            }
+        },
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    class SessionContext:
+        def __init__(self, session):
+            self._session = session
+
+        async def __aenter__(self):
+            return self._session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"))
+    monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", AsyncMock(return_value=False))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.increment_starvation_counter", AsyncMock(return_value=5))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.reset_starvation_counter", AsyncMock())
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
+
+    dispatch = Mock()
+    monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
+
+    result = await step_tasks._execute_run("run-starve-replan")
+
+    assert result["status"] == "failed"
+    assert result["bucket_starvation"] is True
+    dispatch.assert_not_called()
+
+    await db_session.refresh(run)
+    assert str(run.status) == "failed"
+    config = run.config if isinstance(run.config, dict) else {}
+    assert config.get("__starvation_replan__") is True
+
+
+@pytest.mark.asyncio
+async def test_bucket_starvation_wait_keeps_requeuing(db_session, monkeypatch):
+    """When on_bucket_starvation='wait' (default), keeps requeuing even after many attempts."""
+    run = RunModel(
+        id="run-starve-wait",
+        user_task="Task",
+        status=RunStatus.READY,
+        config={
+            "queue_policy": {
+                "queue": "default",
+                "bucket": "b-3",
+                "concurrency_limit": 1,
+                "requeue_delay_seconds": 5,
+                "on_bucket_starvation": "wait",
+            }
+        },
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    class SessionContext:
+        def __init__(self, session):
+            self._session = session
+
+        async def __aenter__(self):
+            return self._session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"))
+    monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", AsyncMock(return_value=False))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.increment_starvation_counter", AsyncMock(return_value=999))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
+
+    dispatch = Mock()
+    monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
+
+    result = await step_tasks._execute_run("run-starve-wait")
+
+    assert result["deferred"] is True
+    assert result["status"] == "ready"
+    dispatch.assert_called_once()

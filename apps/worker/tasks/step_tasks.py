@@ -101,6 +101,34 @@ async def _execute_run(run_id: str) -> dict:
         bucket_manager = RedisConcurrencyBucketManager(settings.redis_url)
         acquired_bucket = await bucket_manager.acquire(run_id=run_id, policy=queue_policy)
         if not acquired_bucket:
+            attempts = await bucket_manager.increment_starvation_counter(run_id)
+            starvation_exceeded = (
+                queue_policy.on_bucket_starvation != "wait"
+                and queue_policy.max_bucket_retries > 0
+                and attempts >= queue_policy.max_bucket_retries
+            )
+            if starvation_exceeded:
+                await bucket_manager.reset_starvation_counter(run_id)
+                run.status = "failed"
+                run.error = (
+                    f"bucket_starvation: exhausted {attempts} attempts "
+                    f"for bucket '{queue_policy.bucket}'"
+                )
+                if queue_policy.on_bucket_starvation == "replan":
+                    run.config = {
+                        **(run.config if isinstance(run.config, dict) else {}),
+                        "__starvation_replan__": True,
+                    }
+                await session.commit()
+                await bucket_manager.close()
+                return {
+                    "run_id": run_id,
+                    "status": "failed",
+                    "current_node_id": None,
+                    "queued_followup": False,
+                    "bucket_starvation": True,
+                    "bucket": queue_policy.bucket,
+                }
             await bucket_manager.close()
             _dispatch_run_execution(
                 run_id,
@@ -115,6 +143,7 @@ async def _execute_run(run_id: str) -> dict:
                 "deferred": True,
                 "bucket": queue_policy.bucket,
             }
+        await bucket_manager.reset_starvation_counter(run_id)
 
         registry = AgentRegistryService(session)
         agents = await registry.list_runtime_agents(enabled_only=False)

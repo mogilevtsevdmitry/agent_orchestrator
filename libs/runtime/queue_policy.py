@@ -16,6 +16,9 @@ class RunQueuePolicy:
     requeue_delay_seconds: int = 5
     lease_ttl_seconds: int = 900
     auto_resume_on_approval: bool = False
+    max_bucket_retries: int = 20
+    on_bucket_starvation: str = "wait"  # wait | fail | replan
+    on_approval_rejected: str = "block"  # block | fail | replan
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -45,6 +48,16 @@ def resolve_run_queue_policy(config: dict[str, Any] | None) -> RunQueuePolicy:
     lease_ttl_seconds = max(_as_int(policy.get("lease_ttl_seconds", 900), 900), 30)
     auto_resume = bool(policy.get("auto_resume_on_approval"))
 
+    max_bucket_retries = max(_as_int(policy.get("max_bucket_retries", 20), 20), 1)
+
+    on_bucket_starvation = str(policy.get("on_bucket_starvation", "wait") or "wait").strip().lower()
+    if on_bucket_starvation not in {"wait", "fail", "replan"}:
+        on_bucket_starvation = "wait"
+
+    on_approval_rejected = str(policy.get("on_approval_rejected", "block") or "block").strip().lower()
+    if on_approval_rejected not in {"block", "fail", "replan"}:
+        on_approval_rejected = "block"
+
     return RunQueuePolicy(
         queue=queue_name,
         bucket=bucket,
@@ -52,6 +65,9 @@ def resolve_run_queue_policy(config: dict[str, Any] | None) -> RunQueuePolicy:
         requeue_delay_seconds=requeue_delay_seconds,
         lease_ttl_seconds=lease_ttl_seconds,
         auto_resume_on_approval=auto_resume,
+        max_bucket_retries=max_bucket_retries,
+        on_bucket_starvation=on_bucket_starvation,
+        on_approval_rejected=on_approval_rejected,
     )
 
 
@@ -145,6 +161,30 @@ return 1
                 counter_key,
                 policy.lease_ttl_seconds,
             )
+        except Exception:
+            return
+
+    async def increment_starvation_counter(self, run_id: str) -> int:
+        """Increment and return bucket starvation attempt count for a run."""
+        client = await self._client_or_none()
+        if client is None:
+            return 0
+        try:
+            key = f"bucket-starvation:{run_id}:attempts"
+            count = await client.incr(key)
+            await client.expire(key, 3600)
+            return int(count)
+        except Exception:
+            return 0
+
+    async def reset_starvation_counter(self, run_id: str) -> None:
+        """Reset bucket starvation counter after successful acquisition."""
+        client = await self._client_or_none()
+        if client is None:
+            return
+        try:
+            key = f"bucket-starvation:{run_id}:attempts"
+            await client.delete(key)
         except Exception:
             return
 
