@@ -21,6 +21,7 @@ interface ProviderPreset {
   base_url: string;
   auth_mode: string;
   api_key_ref: string;
+  default_model_name: string;
   description: string;
 }
 
@@ -31,6 +32,7 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     base_url: "https://api.openai.com/v1",
     auth_mode: "api_key",
     api_key_ref: "OPENAI_API_KEY",
+    default_model_name: "gpt-4o-mini",
     description: "GPT-4o, GPT-4o-mini, o1, o3",
   },
   anthropic: {
@@ -39,6 +41,7 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     base_url: "https://api.anthropic.com",
     auth_mode: "api_key",
     api_key_ref: "ANTHROPIC_API_KEY",
+    default_model_name: "claude-3-5-haiku-latest",
     description: "Claude Opus, Sonnet, Haiku",
   },
   openrouter: {
@@ -47,6 +50,7 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     base_url: "https://openrouter.ai/api/v1",
     auth_mode: "api_key",
     api_key_ref: "OPENROUTER_API_KEY",
+    default_model_name: "",
     description: "Multi-provider gateway",
   },
   ollama: {
@@ -55,6 +59,7 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     base_url: "http://localhost:11434",
     auth_mode: "none",
     api_key_ref: "",
+    default_model_name: "llama3.1",
     description: "Local models (Llama, Mistral, etc.)",
   },
   custom: {
@@ -63,6 +68,7 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     base_url: "",
     auth_mode: "api_key",
     api_key_ref: "",
+    default_model_name: "",
     description: "Any OpenAI-compatible API",
   },
 };
@@ -80,6 +86,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
   const [authMode, setAuthMode] = useState("api_key");
   const [apiKey, setApiKey] = useState("");
   const [apiKeyRef, setApiKeyRef] = useState("");
+  const [defaultModelName, setDefaultModelName] = useState("");
 
   useEffect(() => {
     if (provider) {
@@ -89,6 +96,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
       setAuthMode(provider.auth_mode);
       setApiKey("");
       setApiKeyRef(provider.api_key_ref);
+      setDefaultModelName(provider.default_model_name);
       setSelectedPreset(null);
     } else {
       setName("");
@@ -97,6 +105,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
       setAuthMode("api_key");
       setApiKey("");
       setApiKeyRef("");
+      setDefaultModelName("");
       setSelectedPreset(null);
     }
   }, [provider, open]);
@@ -110,6 +119,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
     setAuthMode(preset.auth_mode);
     setApiKey("");
     setApiKeyRef(preset.api_key_ref);
+    setDefaultModelName(preset.default_model_name);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -121,8 +131,9 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
         base_url: string;
         auth_mode: string;
         api_key_ref: string;
+        default_model_name: string;
         api_key?: string;
-      } = { name, type, base_url: baseUrl, auth_mode: authMode, api_key_ref: apiKeyRef };
+      } = { name, type, base_url: baseUrl, auth_mode: authMode, api_key_ref: apiKeyRef, default_model_name: defaultModelName.trim() };
       if (apiKey.trim()) {
         data.api_key = apiKey;
       }
@@ -138,6 +149,7 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
         auth_mode: authMode,
         api_key: apiKey,
         api_key_ref: apiKeyRef,
+        default_model_name: defaultModelName.trim(),
       });
     }
     onOpenChange(false);
@@ -254,6 +266,18 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
                   </div>
                 </>
               )}
+
+              <div>
+                <label className="text-sm font-medium mb-1 block">{t("providers.defaultModelName")}</label>
+                <input
+                  type="text"
+                  value={defaultModelName}
+                  onChange={(e) => setDefaultModelName(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                  placeholder={t("providers.defaultModelPlaceholder")}
+                />
+                <p className="text-xs text-muted-foreground mt-1">{t("providers.defaultModelHint")}</p>
+              </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -372,6 +396,18 @@ export function ProviderFormDialog({ open, onOpenChange, provider }: ProviderFor
                   </div>
                 </>
               )}
+
+              <div>
+                <label className="text-sm font-medium mb-1 block">{t("providers.defaultModelName")}</label>
+                <input
+                  type="text"
+                  value={defaultModelName}
+                  onChange={(e) => setDefaultModelName(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary"
+                  placeholder={t("providers.defaultModelPlaceholder")}
+                />
+                <p className="text-xs text-muted-foreground mt-1">{t("providers.defaultModelHint")}</p>
+              </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button

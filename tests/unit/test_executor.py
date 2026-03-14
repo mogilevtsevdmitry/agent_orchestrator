@@ -278,6 +278,35 @@ async def test_execute_run_caps_step_max_tokens_before_llm_call(
 
 
 @pytest.mark.asyncio
+async def test_execute_run_uses_agent_provider_configuration(
+    session: AsyncMock,
+    llm_service: AsyncMock,
+    context_builder: MagicMock,
+) -> None:
+    run = _make_run()
+    step = _make_step()
+    agents = {"developer": _make_agent(provider_id="provider-1")}
+
+    executor = SequentialExecutor(session, llm_service, context_builder)
+
+    with (
+        patch.object(executor, "_get_run", return_value=run),
+        patch.object(executor, "_get_steps", return_value=[step]),
+        patch.object(
+            executor,
+            "_resolve_agent_llm_kwargs",
+            new=AsyncMock(return_value={"api_key": "provider-secret", "api_base": "https://ai.example.com/v1", "custom_llm_provider": "openai"}),
+        ),
+    ):
+        await executor.execute_run("run-1", agents)
+
+    _, kwargs = llm_service.complete.await_args
+    assert kwargs["api_key"] == "provider-secret"
+    assert kwargs["api_base"] == "https://ai.example.com/v1"
+    assert kwargs["custom_llm_provider"] == "openai"
+
+
+@pytest.mark.asyncio
 async def test_execute_run_not_found(
     session: AsyncMock,
     llm_service: AsyncMock,
@@ -693,6 +722,48 @@ def test_derive_governance_blocking_reason_uses_questions() -> None:
 
     assert "Нужно уточнение" in reason
     assert "refresh token" in reason
+
+
+def test_extract_execution_step_definitions_preserves_run_input_context() -> None:
+    executor = SequentialExecutor(AsyncMock(), AsyncMock())
+    run = _make_run(
+        config={
+            "input_files": [
+                {
+                    "name": "benchmark-review-test.tsx",
+                    "relative_path": "benchmark-review-test.tsx",
+                    "content": "const API_KEY = 'secret';",
+                }
+            ],
+            "project_context": {"source_type": "local_path", "working_directory": "/tmp/project"},
+        }
+    )
+    run.user_task = "Проведи код-ревью вложенного файла."
+    envelope = {
+        "result": {
+            "execution_plan": [
+                {
+                    "agent_key": "code-review",
+                    "title": "Code Review",
+                    "instruction": "Проведи детальный код-ревью файла.",
+                }
+            ]
+        }
+    }
+
+    with patch.object(executor, "_resolve_configured_agent_name", return_value="Code Review"):
+        step_defs = executor._extract_execution_step_definitions(
+            run=run,
+            envelope=envelope,
+            fallback_agent="Code Review",
+        )
+
+    assert len(step_defs) == 1
+    input_data = step_defs[0]["input_data"]
+    assert input_data["source_task"] == run.user_task
+    assert input_data["project_context"]["working_directory"] == "/tmp/project"
+    assert input_data["input_files"][0]["relative_path"] == "benchmark-review-test.tsx"
+    assert input_data["input_files"][0]["content"] == "const API_KEY = 'secret';"
 
 
 def test_extract_governance_open_questions_excludes_system_diagnostics() -> None:

@@ -16,6 +16,7 @@ class TestCreateProvider:
             "type": "openai",
             "api_key": "db-secret",
             "api_key_ref": "OPENAI_API_KEY",
+            "default_model_name": "gpt-4o-mini",
         })
         assert resp.status_code == 201
         data = resp.json()
@@ -23,6 +24,7 @@ class TestCreateProvider:
         assert data["slug"] == "openai"
         assert data["type"] == "openai"
         assert data["auth_mode"] == "api_key"
+        assert data["default_model_name"] == "gpt-4o-mini"
         assert data["has_api_key"] is True
         assert data["enabled"] is True
         assert data["is_default"] is False
@@ -125,12 +127,14 @@ class TestUpdateProvider:
             "name": "Updated",
             "base_url": "https://new.api.com",
             "api_key": "updated-secret",
+            "default_model_name": "gpt-4o-mini",
         })
         assert resp.status_code == 200
         data = resp.json()
         assert data["name"] == "Updated"
         assert data["slug"] == "updated"
         assert data["base_url"] == "https://new.api.com"
+        assert data["default_model_name"] == "gpt-4o-mini"
         assert data["has_api_key"] is True
 
     @pytest.mark.asyncio

@@ -85,6 +85,23 @@ class TestProviderCreate:
         assert provider.auth_mode == "none"
         assert provider.enabled is False
 
+    @pytest.mark.asyncio
+    async def test_create_provider_with_default_model(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        provider = await svc.create(
+            name="OpenAI",
+            type="openai",
+            default_model_name="gpt-4o-mini",
+        )
+
+        default_model_name = await svc.get_default_model_name(provider.id)
+        models = await svc.list_models(provider.id)
+
+        assert default_model_name == "gpt-4o-mini"
+        assert len(models) == 1
+        assert models[0].is_default is True
+        assert models[0].enabled is True
+
 
 # ── Get ─────────────────────────────────────────────
 
@@ -175,6 +192,17 @@ class TestProviderUpdate:
         assert updated.base_url == "https://new.api.com"
         assert updated.api_key == "updated-secret"
         assert updated.api_key_ref == "NEW_KEY"
+
+    @pytest.mark.asyncio
+    async def test_update_upserts_default_model(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        p = await svc.create(name="Custom", type="custom")
+
+        updated = await svc.update(p.id, default_model_name="wormsoft/gpt-5.2")
+        default_model_name = await svc.get_default_model_name(p.id)
+
+        assert updated is not None
+        assert default_model_name == "wormsoft/gpt-5.2"
 
 
 # ── Enable / Disable ───────────────────────────────
@@ -369,6 +397,46 @@ class TestProviderTestConnection:
         assert result["ok"] is True
         assert called_kwargs["api_key"] == "db-secret"
         assert called_kwargs["drop_params"] is True
+        assert called_kwargs["model"] == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_connection_uses_default_model_when_configured(self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch):
+        svc = ProviderService(db_session)
+        p = await svc.create(
+            name="Custom API",
+            type="custom",
+            api_key="db-secret",
+            default_model_name="wormsoft/gpt-5.2",
+        )
+
+        called_kwargs: dict = {}
+
+        async def fake_acompletion(**kwargs):
+            called_kwargs.update(kwargs)
+            return {"id": "fake"}
+
+        fake_litellm = types.SimpleNamespace(acompletion=fake_acompletion)
+        monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+
+        result = await svc.test_connection(p.id)
+
+        assert result["ok"] is True
+        assert called_kwargs["model"] == "gpt-5.2"
+        assert called_kwargs["custom_llm_provider"] == "openai"
+
+    @pytest.mark.asyncio
+    async def test_connection_requires_default_model_for_custom_provider(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        p = await svc.create(
+            name="Custom API",
+            type="custom",
+            api_key="db-secret",
+        )
+
+        result = await svc.test_connection(p.id)
+
+        assert result["ok"] is False
+        assert "default model" in result["error"].lower()
 
     @pytest.mark.asyncio
     async def test_connection_openrouter_usage_param_fallback(
@@ -382,6 +450,7 @@ class TestProviderTestConnection:
             type="openrouter",
             base_url="https://openrouter.ai/api/v1",
             api_key="db-secret",
+            default_model_name="openai/gpt-4o-mini",
         )
 
         async def fail_acompletion(**_kwargs):
@@ -404,3 +473,21 @@ class TestProviderTestConnection:
         result = await svc.test_connection(p.id)
         assert result["ok"] is True
         assert called["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_build_completion_config_for_custom_provider_uses_provider_credentials(self, db_session: AsyncSession):
+        svc = ProviderService(db_session)
+        p = await svc.create(
+            name="Custom API",
+            type="custom",
+            base_url="https://ai.wormsoft.ru/api/gpt",
+            api_key="db-secret",
+            default_model_name="wormsoft/gpt-5.2",
+        )
+
+        config = await svc.build_completion_config(provider_id=p.id, requested_model_name="wormsoft/gpt-5.2")
+
+        assert config["model"] == "gpt-5.2"
+        assert config["api_key"] == "db-secret"
+        assert config["api_base"] == "https://ai.wormsoft.ru/api/gpt"
+        assert config["custom_llm_provider"] == "openai"

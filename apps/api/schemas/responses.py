@@ -283,6 +283,7 @@ class ProviderResponse(BaseModel):
     base_url: str = ""
     auth_mode: str = "api_key"
     api_key_ref: str = ""
+    default_model_name: str = ""
     has_api_key: bool = False
     enabled: bool = True
     is_default: bool = False

@@ -18,7 +18,7 @@ from libs.providers.service import ProviderService
 router = APIRouter(prefix="/api/v1/providers", tags=["providers"])
 
 
-def _to_response(p: ProviderModel) -> ProviderResponse:
+async def _to_response(p: ProviderModel, svc: ProviderService) -> ProviderResponse:
     return ProviderResponse(
         id=p.id,
         name=p.name,
@@ -27,6 +27,7 @@ def _to_response(p: ProviderModel) -> ProviderResponse:
         base_url=p.base_url,
         auth_mode=p.auth_mode,
         api_key_ref=p.api_key_ref,
+        default_model_name=await svc.get_default_model_name(p.id),
         has_api_key=bool((p.api_key or "").strip()),
         enabled=p.enabled,
         is_default=p.is_default,
@@ -59,7 +60,7 @@ async def list_providers(
 ):
     svc = ProviderService(db)
     providers = await svc.list_all(enabled_only=enabled_only)
-    return [_to_response(p) for p in providers]
+    return [await _to_response(p, svc) for p in providers]
 
 
 @router.post("", response_model=ProviderResponse, status_code=201)
@@ -82,10 +83,11 @@ async def create_provider(
         auth_mode=body.auth_mode,
         api_key=body.api_key,
         api_key_ref=body.api_key_ref,
+        default_model_name=body.default_model_name,
         enabled=body.enabled,
         is_default=body.is_default,
     )
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.get("/{provider_id}", response_model=ProviderResponse)
@@ -97,7 +99,7 @@ async def get_provider(
     provider = await svc.get(provider_id)
     if not provider:
         raise HTTPException(404, "Provider not found")
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.patch("/{provider_id}", response_model=ProviderResponse)
@@ -114,7 +116,7 @@ async def update_provider(
     provider = await svc.update(provider_id, **updates)
     if not provider:
         raise HTTPException(404, "Provider not found")
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.post("/{provider_id}/test", response_model=ProviderTestResponse)
@@ -139,7 +141,7 @@ async def enable_provider(
     provider = await svc.enable(provider_id)
     if not provider:
         raise HTTPException(404, "Provider not found")
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.post("/{provider_id}/disable", response_model=ProviderResponse)
@@ -151,7 +153,7 @@ async def disable_provider(
     provider = await svc.disable(provider_id)
     if not provider:
         raise HTTPException(404, "Provider not found")
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.post("/{provider_id}/set-default", response_model=ProviderResponse)
@@ -163,7 +165,7 @@ async def set_default_provider(
     provider = await svc.set_default(provider_id)
     if not provider:
         raise HTTPException(404, "Provider not found")
-    return _to_response(provider)
+    return await _to_response(provider, svc)
 
 
 @router.delete("/{provider_id}", status_code=204)

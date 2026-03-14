@@ -40,6 +40,7 @@ class ProviderService:
         auth_mode: str = "api_key",
         api_key: str = "",
         api_key_ref: str = "",
+        default_model_name: str = "",
         enabled: bool = True,
         is_default: bool = False,
     ) -> ProviderModel:
@@ -61,6 +62,8 @@ class ProviderService:
             await self._clear_default()
         self.session.add(provider)
         await self.session.commit()
+        if default_model_name.strip():
+            await self.upsert_default_model(provider.id, default_model_name)
         await self.session.refresh(provider)
         return provider
 
@@ -99,6 +102,7 @@ class ProviderService:
         allowed_fields = {
             "name", "type", "base_url", "auth_mode", "api_key", "api_key_ref",
         }
+        default_model_name = kwargs.pop("default_model_name", None)
         for key, value in kwargs.items():
             if key in allowed_fields and value is not None:
                 setattr(provider, key, value)
@@ -106,6 +110,8 @@ class ProviderService:
             provider.slug = _slugify(str(kwargs["name"]))
 
         await self.session.commit()
+        if isinstance(default_model_name, str) and default_model_name.strip():
+            await self.upsert_default_model(provider_id, default_model_name)
         await self.session.refresh(provider)
         return provider
 
@@ -177,30 +183,14 @@ class ProviderService:
             # Try to import and call litellm for a minimal completion
             import litellm
 
-            model_prefix = ""
-            if provider.type == "openrouter":
-                model_prefix = "openrouter/"
-            elif provider.type == "ollama":
-                model_prefix = "ollama/"
-
-            # Use a known small model or first available model
-            test_model = f"{model_prefix}gpt-3.5-turbo"
-            models = await self.list_models(provider_id)
-            if models:
-                enabled_models = [m for m in models if m.enabled]
-                if enabled_models:
-                    test_model = f"{model_prefix}{enabled_models[0].model_name}"
+            completion_config = await self.build_completion_config(provider_id=provider.id)
 
             kwargs: dict = {
-                "model": test_model,
+                **completion_config,
                 "messages": [{"role": "user", "content": "ping"}],
                 "max_tokens": 5,
                 "drop_params": True,
             }
-            if api_key:
-                kwargs["api_key"] = api_key
-            if provider.base_url:
-                kwargs["api_base"] = provider.base_url
 
             try:
                 await litellm.acompletion(**kwargs)
@@ -237,6 +227,16 @@ class ProviderService:
             .order_by(ProviderModelModel.model_name)
         )
         return list(result.scalars().all())
+
+    async def get_default_model_name(self, provider_id: str) -> str:
+        models = await self.list_models(provider_id)
+        default_model = next((model for model in models if model.is_default), None)
+        if default_model is not None:
+            return default_model.model_name
+        enabled_model = next((model for model in models if model.enabled), None)
+        if enabled_model is not None:
+            return enabled_model.model_name
+        return ""
 
     async def sync_models(
         self,
@@ -278,6 +278,65 @@ class ProviderService:
             await self.session.refresh(m)
         return created
 
+    async def upsert_default_model(self, provider_id: str, model_name: str) -> ProviderModelModel | None:
+        normalized_name = str(model_name or "").strip()
+        if not normalized_name:
+            return None
+
+        provider = await self.get(provider_id)
+        if not provider:
+            return None
+
+        existing_models = await self.list_models(provider_id)
+        target_model: ProviderModelModel | None = None
+        for model in existing_models:
+            model.is_default = False
+            if model.model_name == normalized_name:
+                target_model = model
+
+        if target_model is None:
+            target_model = ProviderModelModel(
+                id=str(uuid.uuid4()),
+                provider_id=provider_id,
+                model_name=normalized_name,
+                display_name=normalized_name,
+                enabled=True,
+                is_default=True,
+                metadata_json={},
+            )
+            self.session.add(target_model)
+        else:
+            target_model.enabled = True
+            target_model.is_default = True
+            if not (target_model.display_name or "").strip():
+                target_model.display_name = normalized_name
+
+        await self.session.commit()
+        await self.session.refresh(target_model)
+        return target_model
+
+    async def build_completion_config(
+        self,
+        *,
+        provider_id: str,
+        requested_model_name: str | None = None,
+    ) -> dict[str, object]:
+        provider = await self.get(provider_id)
+        if not provider:
+            raise ValueError("Provider not found")
+
+        resolved_model_name = await self._resolve_runtime_model(provider=provider, requested_model_name=requested_model_name)
+        config: dict[str, object] = {"model": resolved_model_name}
+
+        api_key = self._resolve_provider_api_key(provider)
+        if api_key:
+            config["api_key"] = api_key
+        if provider.base_url:
+            config["api_base"] = provider.base_url
+        if provider.type == "custom":
+            config["custom_llm_provider"] = "openai"
+        return config
+
     # ── Private ─────────────────────────────────────
 
     async def _clear_default(self) -> None:
@@ -297,6 +356,61 @@ class ProviderService:
         if provider.api_key_ref:
             return os.environ.get(provider.api_key_ref, "")
         return ""
+
+    async def _resolve_test_model(self, provider: ProviderModel) -> str:
+        default_model_name = await self.get_default_model_name(provider.id)
+        if default_model_name:
+            return self._normalize_runtime_model_name(provider=provider, model_name=default_model_name)
+
+        fallback_models = {
+            "openai": "gpt-4o-mini",
+            "anthropic": "claude-3-5-haiku-latest",
+            "ollama": "llama3.1",
+        }
+        fallback_model = fallback_models.get(provider.type)
+        if fallback_model:
+            return self._normalize_runtime_model_name(provider=provider, model_name=fallback_model)
+
+        raise ValueError(
+            "Default model is not configured for this provider. "
+            "Set a default model before testing the connection."
+        )
+
+    async def _resolve_runtime_model(self, *, provider: ProviderModel, requested_model_name: str | None) -> str:
+        candidate = str(requested_model_name or "").strip()
+        if not candidate:
+            candidate = await self._resolve_test_model(provider)
+        return self._normalize_runtime_model_name(provider=provider, model_name=candidate)
+
+    @staticmethod
+    def _normalize_runtime_model_name(*, provider: ProviderModel, model_name: str) -> str:
+        normalized_name = str(model_name or "").strip()
+        if not normalized_name:
+            return normalized_name
+        known_prefixes = (
+            "openai/",
+            "anthropic/",
+            "openrouter/",
+            "ollama/",
+            "gemini/",
+            "bedrock/",
+            "azure/",
+            "vertex_ai/",
+            "huggingface/",
+            "mistral/",
+            "groq/",
+            "cohere/",
+            "deepseek/",
+        )
+        if normalized_name.startswith(known_prefixes):
+            return normalized_name
+        if provider.type == "custom" and "/" in normalized_name:
+            return normalized_name.split("/", 1)[1].strip() or normalized_name
+        if provider.type == "openrouter":
+            return f"openrouter/{normalized_name}"
+        if provider.type == "ollama":
+            return f"ollama/{normalized_name}"
+        return normalized_name
 
     @staticmethod
     async def _test_openrouter_models_endpoint(provider: ProviderModel, api_key: str) -> None:

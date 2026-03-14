@@ -168,6 +168,7 @@ class CreateProviderRequest(BaseModel):
     auth_mode: str = Field("api_key", description="Authentication mode")
     api_key: str = Field("", description="Provider API key stored in DB")
     api_key_ref: str = Field("", description="Environment variable name for API key")
+    default_model_name: str = Field("", description="Default model name for provider health checks and agent defaults")
     enabled: bool = Field(True, description="Whether provider is enabled")
     is_default: bool = Field(False, description="Set as default provider")
 
@@ -179,6 +180,7 @@ class UpdateProviderRequest(BaseModel):
     auth_mode: str | None = Field(None, description="Authentication mode")
     api_key: str | None = Field(None, description="Provider API key stored in DB")
     api_key_ref: str | None = Field(None, description="Environment variable name")
+    default_model_name: str | None = Field(None, description="Default model name for provider health checks and agent defaults")
 
 
 class ModelEntry(BaseModel):

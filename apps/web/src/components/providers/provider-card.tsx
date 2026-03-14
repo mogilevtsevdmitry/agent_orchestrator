@@ -74,58 +74,69 @@ export function ProviderCard({ provider, onEdit, onToggle, onSetDefault, onTest,
         )}
       </div>
 
-      <div className="flex items-center gap-1.5 border-t border-border pt-3">
-        <button
-          onClick={() => onEdit(provider)}
-          className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
-        >
-          <Edit2 className="h-3 w-3" />
-          {t("common.edit")}
-        </button>
-        <button
-          onClick={() => onTest(provider)}
-          className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
-        >
-          <Activity className="h-3 w-3" />
-          {t("providers.test")}
-        </button>
-        {!provider.is_default && provider.enabled && (
+      {provider.default_model_name && (
+        <div className="mb-4 text-xs text-muted-foreground">
+          <span>{t("providers.defaultModelName")}: </span>
+          <span className="font-mono break-all">{provider.default_model_name}</span>
+        </div>
+      )}
+
+      <div className="border-t border-border pt-3">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
-            onClick={() => onSetDefault(provider)}
-            className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
+            onClick={() => onEdit(provider)}
+            className="inline-flex flex-shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
           >
-            <Zap className="h-3 w-3" />
-            {t("providers.setDefault")}
+            <Edit2 className="h-3 w-3" />
+            {t("common.edit")}
           </button>
-        )}
-        <button
-          onClick={() => onToggle(provider)}
-          className={cn(
-            "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ml-auto transition-colors",
-            provider.enabled
-              ? "text-red-500 hover:bg-red-500/10"
-              : "text-emerald-500 hover:bg-emerald-500/10"
+          <button
+            onClick={() => onTest(provider)}
+            className="inline-flex flex-shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
+          >
+            <Activity className="h-3 w-3" />
+            {t("providers.test")}
+          </button>
+          {!provider.is_default && provider.enabled && (
+            <button
+              onClick={() => onSetDefault(provider)}
+              className="inline-flex flex-shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted transition-colors"
+            >
+              <Zap className="h-3 w-3" />
+              {t("providers.setDefault")}
+            </button>
           )}
-        >
-          {provider.enabled ? (
-            <>
-              <PowerOff className="h-3 w-3" />
-              {t("providers.disable")}
-            </>
-          ) : (
-            <>
-              <Power className="h-3 w-3" />
-              {t("providers.enable")}
-            </>
-          )}
-        </button>
-        <button
-          onClick={() => onDelete(provider)}
-          className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/10 transition-colors"
-        >
-          <Trash2 className="h-3 w-3" />
-          {t("providers.delete")}
-        </button>
+          <div className="ml-auto flex flex-wrap justify-end gap-1.5">
+            <button
+              onClick={() => onToggle(provider)}
+              className={cn(
+                "inline-flex flex-shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                provider.enabled
+                  ? "text-red-500 hover:bg-red-500/10"
+                  : "text-emerald-500 hover:bg-emerald-500/10"
+              )}
+            >
+              {provider.enabled ? (
+                <>
+                  <PowerOff className="h-3 w-3" />
+                  {t("providers.disable")}
+                </>
+              ) : (
+                <>
+                  <Power className="h-3 w-3" />
+                  {t("providers.enable")}
+                </>
+              )}
+            </button>
+            <button
+              onClick={() => onDelete(provider)}
+              className="inline-flex flex-shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/10 transition-colors"
+            >
+              <Trash2 className="h-3 w-3" />
+              {t("providers.delete")}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

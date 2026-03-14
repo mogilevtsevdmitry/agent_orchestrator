@@ -418,6 +418,7 @@ export interface ProviderResponse {
   base_url: string;
   auth_mode: string;
   api_key_ref: string;
+  default_model_name: string;
   has_api_key: boolean;
   enabled: boolean;
   is_default: boolean;
@@ -447,6 +448,7 @@ export interface CreateProviderRequest {
   auth_mode?: string;
   api_key?: string;
   api_key_ref?: string;
+  default_model_name?: string;
   enabled?: boolean;
   is_default?: boolean;
 }
@@ -458,6 +460,7 @@ export interface UpdateProviderRequest {
   auth_mode?: string;
   api_key?: string;
   api_key_ref?: string;
+  default_model_name?: string;
 }
 
 export interface ModelEntry {

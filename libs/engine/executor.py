@@ -39,6 +39,7 @@ from libs.engine.policy_gate import ActionApprovalRequired, RuntimeActionPolicyG
 from libs.engine.state_machine import RunStateMachine, StepStateMachine
 from libs.observability.events import EventEmitter
 from libs.policies.engine import PolicyEngine, SpendLimitPolicy
+from libs.providers.service import ProviderService
 from libs.runtime.llm_models import LLMError, LLMMessage
 
 if TYPE_CHECKING:
@@ -3331,11 +3332,13 @@ class SequentialExecutor:
     ) -> Any:
         try:
             resolved_max_tokens = self._resolve_step_max_tokens(agent)
+            provider_kwargs = await self._resolve_agent_llm_kwargs(agent)
             response = await self.llm.complete(
                 messages=messages,
                 model=agent.model_profile.model_name,
                 temperature=agent.model_profile.temperature,
                 max_tokens=resolved_max_tokens,
+                **provider_kwargs,
             )
         except LLMError as exc:
             raise ExecutionError(str(exc)) from exc
@@ -3465,6 +3468,21 @@ class SequentialExecutor:
             if value > 0:
                 return min(value, 10)
         return 3
+
+    async def _resolve_agent_llm_kwargs(self, agent: AgentSchema) -> dict[str, Any]:
+        provider_id = str(getattr(agent, "provider_id", "") or "").strip()
+        if not provider_id:
+            return {}
+
+        provider_service = ProviderService(self.session)
+        completion_config = await provider_service.build_completion_config(
+            provider_id=provider_id,
+            requested_model_name=agent.model_profile.model_name,
+        )
+        normalized_model = str(completion_config.pop("model", "") or "").strip()
+        if normalized_model:
+            agent.model_profile.model_name = normalized_model
+        return completion_config
 
     def _build_internal_turn_guidance(
         self,
@@ -4752,6 +4770,7 @@ class SequentialExecutor:
         envelope: dict[str, Any],
         fallback_agent: str,
     ) -> list[dict[str, Any]]:
+        runtime_context = self._build_run_execution_context(run)
         result = envelope.get("result") if isinstance(envelope.get("result"), dict) else {}
         execution_plan = None
         for key in ("execution_plan", "plan", "pipeline", "steps"):
@@ -4780,8 +4799,9 @@ class SequentialExecutor:
                         "instruction": instruction,
                         "input_data": {
                             "phase": "execution",
-                            "source_task": "",
+                            "source_task": run.user_task,
                             "execution_plan_step": True,
+                            **runtime_context,
                         },
                     }
                 )
@@ -4805,8 +4825,9 @@ class SequentialExecutor:
                 "instruction": self._build_execution_instruction_from_governance(envelope),
                 "input_data": {
                     "phase": "execution",
-                    "source_task": "",
+                    "source_task": run.user_task,
                     "pre_analysis_required": True,
+                    **runtime_context,
                 },
             }
         ]
