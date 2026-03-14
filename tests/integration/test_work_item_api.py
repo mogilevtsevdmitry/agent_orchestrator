@@ -383,6 +383,9 @@ class TestWorkItemApi:
         assert spawned_run is not None
         assert spawned_run.config["permission_profile_id"] == permission_profile_id
         assert spawned_run.config["quality_gates"]["enabled"] is True
+        assert spawned_run.config["queue_policy"]["bucket"] == f"work-item:{root_item_id}"
+        assert spawned_run.config["queue_policy"]["concurrency_limit"] == 1
+        assert spawned_run.config["queue_policy"]["auto_resume_on_approval"] is True
 
         summary = await api_client.get(f"/api/v1/work-items/{root_item_id}/orchestration")
         assert summary.status_code == 200

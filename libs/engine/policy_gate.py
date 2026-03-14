@@ -107,6 +107,12 @@ class RuntimeActionPolicyGate:
             "subject": approval_subject,
             "agent_id": agent.id,
             "agent_name": agent.name,
+            "permission_profile_id": str((run.config or {}).get("permission_profile_id", "")).strip()
+            if isinstance(getattr(run, "config", None), dict)
+            else "",
+            "queue_policy": dict((run.config or {}).get("queue_policy", {}))
+            if isinstance((run.config or {}).get("queue_policy"), dict)
+            else {},
         }
         await self.ensure_action_approval(
             run=run,

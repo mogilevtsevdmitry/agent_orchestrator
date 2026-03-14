@@ -162,6 +162,27 @@ def _policy_auto_replan_enabled(policy: dict[str, object]) -> bool:
     return bool(policy.get("auto_replan_on_blocked") or policy.get("auto_replan_on_failed"))
 
 
+def _policy_queue_name(policy: dict[str, object]) -> str:
+    queue_name = str(policy.get("queue", "default") or "default").strip().lower()
+    if queue_name not in {"high", "default", "low"}:
+        return "default"
+    return queue_name
+
+
+def _policy_positive_int(policy: dict[str, object], key: str, default: int, minimum: int) -> int:
+    try:
+        value = int(policy.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(value, minimum)
+
+
+def _policy_auto_resume_on_approval(policy: dict[str, object]) -> bool:
+    if "auto_resume_on_approval" in policy:
+        return bool(policy.get("auto_resume_on_approval"))
+    return bool(policy.get("permission_profile_id"))
+
+
 def _combine_work_item_status(statuses: list[str], fallback: str) -> str:
     if not statuses:
         return fallback
@@ -619,6 +640,14 @@ async def orchestrate_work_item(
     permission_profile_id = _policy_permission_profile_id(orchestration)
     concurrency_limit = _policy_concurrency_limit(orchestration)
     quality_gates = orchestration.get("quality_gates", {}) if isinstance(orchestration.get("quality_gates"), dict) else {}
+    queue_policy = {
+        "queue": _policy_queue_name(orchestration),
+        "bucket": str(orchestration.get("queue_bucket") or f"work-item:{item.id}"),
+        "concurrency_limit": concurrency_limit,
+        "requeue_delay_seconds": _policy_positive_int(orchestration, "requeue_delay_seconds", 5, 1),
+        "lease_ttl_seconds": _policy_positive_int(orchestration, "lease_ttl_seconds", 900, 30),
+        "auto_resume_on_approval": _policy_auto_resume_on_approval(orchestration),
+    }
     await _ensure_permission_profile_exists(profile_id=permission_profile_id, db=db)
     dispatch_impl = dispatcher if body.dispatch_runs else (lambda _run_id: None)
 
@@ -680,6 +709,7 @@ async def orchestrate_work_item(
                     "orchestrated": True,
                     "permission_profile_id": permission_profile_id,
                     "quality_gates": quality_gates,
+                    "queue_policy": queue_policy,
                 },
             ),
             db=db,

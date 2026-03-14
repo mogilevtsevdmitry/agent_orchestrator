@@ -39,9 +39,33 @@ def execute_step(self, run_id: str, step_id: str) -> dict:
     return _run_in_worker_loop(_execute_step(run_id, step_id))
 
 
-def enqueue_run_execution(run_id: str) -> None:
+def _dispatch_run_execution(run_id: str, *, queue_name: str = "default", countdown: int = 0) -> None:
+    kwargs: dict[str, object] = {"args": [run_id], "queue": queue_name}
+    if countdown > 0:
+        kwargs["countdown"] = countdown
+    execute_run.apply_async(**kwargs)
+
+
+async def _resolve_run_dispatch_queue(run_id: str) -> str:
+    from libs.domain.config import get_settings
+    from libs.domain.db.base import get_session_factory
+    from libs.domain.db.models import RunModel
+    from libs.runtime.queue_policy import resolve_run_queue_policy
+
+    settings = get_settings()
+    factory = get_session_factory(settings.database_url)
+    async with factory() as session:
+        run = await session.get(RunModel, run_id)
+        if run is None:
+            return "default"
+        config = run.config if isinstance(run.config, dict) else {}
+        return resolve_run_queue_policy(config).queue
+
+
+def enqueue_run_execution(run_id: str, *, countdown: int = 0, queue_name: str | None = None) -> None:
     """Send run execution task to Celery."""
-    execute_run.delay(run_id)
+    resolved_queue = queue_name or _run_in_worker_loop(_resolve_run_dispatch_queue(run_id))
+    _dispatch_run_execution(run_id, queue_name=resolved_queue, countdown=countdown)
 
 
 def get_run_dispatcher() -> Callable[[str], None]:
@@ -58,30 +82,63 @@ async def _execute_run(run_id: str) -> dict:
     from libs.engine.executor import SequentialExecutor
     from libs.registry.service import AgentRegistryService
     from libs.runtime.llm_service import LLMService
+    from libs.runtime.queue_policy import RedisConcurrencyBucketManager, resolve_run_queue_policy
 
     settings = get_settings()
 
     factory = get_session_factory(settings.database_url)
     async with factory() as session:
+        run = await session.get(RunModel, run_id)
+        if run is None:
+            return {
+                "run_id": run_id,
+                "status": "unknown",
+                "current_node_id": None,
+                "queued_followup": False,
+            }
+        config = run.config if isinstance(run.config, dict) else {}
+        queue_policy = resolve_run_queue_policy(config)
+        bucket_manager = RedisConcurrencyBucketManager(settings.redis_url)
+        acquired_bucket = await bucket_manager.acquire(run_id=run_id, policy=queue_policy)
+        if not acquired_bucket:
+            await bucket_manager.close()
+            _dispatch_run_execution(
+                run_id,
+                queue_name=queue_policy.queue,
+                countdown=queue_policy.requeue_delay_seconds,
+            )
+            return {
+                "run_id": run_id,
+                "status": str(run.status),
+                "current_node_id": None,
+                "queued_followup": True,
+                "deferred": True,
+                "bucket": queue_policy.bucket,
+            }
+
         registry = AgentRegistryService(session)
         agents = await registry.list_runtime_agents(enabled_only=False)
         agents_map = {a.name: a for a in agents}
         llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
-        await executor.execute_run(run_id, agents_map)
-        result = await session.execute(select(RunModel).where(RunModel.id == run_id))
-        run = result.scalar_one_or_none()
-        status = run.status if run else "unknown"
-        current_node_id = None
-        if run and isinstance(run.config, dict):
-            runtime = run.config.get("__graph_runtime__")
-            if isinstance(runtime, dict):
-                node_id = runtime.get("current_node_id")
-                current_node_id = str(node_id) if node_id else None
-        needs_followup = bool(run and executor._is_graph_pipeline(run) and str(status) == "running" and current_node_id)
+        try:
+            await executor.execute_run(run_id, agents_map)
+            result = await session.execute(select(RunModel).where(RunModel.id == run_id))
+            run = result.scalar_one_or_none()
+            status = run.status if run else "unknown"
+            current_node_id = None
+            if run and isinstance(run.config, dict):
+                runtime = run.config.get("__graph_runtime__")
+                if isinstance(runtime, dict):
+                    node_id = runtime.get("current_node_id")
+                    current_node_id = str(node_id) if node_id else None
+            needs_followup = bool(run and executor._is_graph_pipeline(run) and str(status) == "running" and current_node_id)
+        finally:
+            await bucket_manager.release(run_id=run_id, policy=queue_policy)
+            await bucket_manager.close()
 
     if needs_followup:
-        enqueue_run_execution(run_id)
+        _dispatch_run_execution(run_id, queue_name=queue_policy.queue)
 
     return {
         "run_id": run_id,

@@ -6,12 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.dependencies import get_db
+from apps.api.dependencies import get_db, get_run_dispatcher
 from apps.api.schemas.requests import ApprovalDecision
 from apps.api.schemas.responses import ApprovalResponse
-from libs.domain.db.models import ApprovalModel
-from libs.domain.enums import ApprovalStatus
+from libs.domain.db.models import ApprovalModel, RunModel
+from libs.domain.enums import ApprovalStatus, RunStatus
 from libs.engine.approval import ApprovalService
+from libs.runtime.queue_policy import resolve_run_queue_policy
 
 router = APIRouter(prefix="/api/v1/approvals", tags=["approvals"])
 
@@ -35,11 +36,13 @@ async def approve(
     approval_id: str,
     body: ApprovalDecision,
     db: AsyncSession = Depends(get_db),
+    dispatcher=Depends(get_run_dispatcher),
 ) -> ApprovalResponse:
     svc = ApprovalService(db)
     approval = await svc.approve(approval_id, reviewer=body.reviewer, comment=body.comment)
     if not approval:
         raise HTTPException(status_code=404, detail="Approval not found")
+    await _auto_resume_run_after_approval(approval=approval, db=db, dispatcher=dispatcher)
     await db.commit()
     return _to_response(approval)
 
@@ -69,3 +72,28 @@ def _to_response(a: ApprovalModel) -> ApprovalResponse:
         decided_at=a.decided_at,
         expires_at=a.expires_at,
     )
+
+
+async def _auto_resume_run_after_approval(
+    *,
+    approval: ApprovalModel,
+    db: AsyncSession,
+    dispatcher,
+) -> None:
+    run = await db.get(RunModel, approval.run_id)
+    if run is None or str(run.status) != RunStatus.PAUSED:
+        return
+    config = run.config if isinstance(run.config, dict) else {}
+    policy = resolve_run_queue_policy(config)
+    if not policy.auto_resume_on_approval:
+        return
+    run.status = RunStatus.READY
+    run.blocked_reason = None
+    run.error = None
+    await db.flush()
+    try:
+        dispatcher(run.id)
+    except Exception as exc:
+        run.status = RunStatus.PAUSED
+        run.blocked_reason = f"dispatch_failed: {exc}"
+        raise HTTPException(status_code=503, detail="Failed to dispatch approved run") from exc

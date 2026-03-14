@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
+from apps.api.dependencies import get_run_dispatcher
 from apps.api.main import app
 from libs.domain.config import Settings
 from libs.domain.db.models import (
@@ -839,6 +840,45 @@ class TestEnhancedApprovals:
         assert resp.status_code == 200
         data = resp.json()
         assert len(data) >= 1
+
+    async def test_approve_auto_resumes_policy_aware_run(self, api_client: AsyncClient, db_session: AsyncSession):
+        run_id, step_id = await _seed_run(db_session, status="paused")
+        approval_id = str(uuid.uuid4())
+        run = await db_session.get(RunModel, run_id)
+        assert run is not None
+        run.blocked_reason = "Action 'system.file.write' requires approval"
+        run.config = {
+            "queue_policy": {
+                "queue": "high",
+                "bucket": "work-item:root-1",
+                "concurrency_limit": 1,
+                "auto_resume_on_approval": True,
+            }
+        }
+        db_session.add(ApprovalModel(
+            id=approval_id,
+            step_id=step_id,
+            run_id=run_id,
+            approval_type="file_write",
+            request_payload={"approval_key": "key-1"},
+            status="pending",
+        ))
+        await db_session.commit()
+
+        queued: list[str] = []
+        app.dependency_overrides[get_run_dispatcher] = lambda: (lambda queued_run_id: queued.append(queued_run_id))
+        _override_db(db_session)
+
+        resp = await api_client.post(
+            f"/api/v1/approvals/{approval_id}/approve",
+            json={"reviewer": "reviewer-1", "comment": "ok"},
+        )
+        assert resp.status_code == 200
+        assert queued == [run_id]
+
+        await db_session.refresh(run)
+        assert run.status == "ready"
+        assert run.blocked_reason is None
 
 
 # ── Logs with step_id filter ─────────────────────────

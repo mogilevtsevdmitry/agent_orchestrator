@@ -1692,7 +1692,17 @@ async def test_enforce_action_runtime_permissions_blocks_disallowed_network_doma
     from libs.permissions.enforcement import PolicyResult
 
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
-    run = _make_run(config={"workspace_id": "ws-1"})
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "permission_profile_id": "perm-runtime",
+            "queue_policy": {
+                "bucket": "work-item:root-1",
+                "concurrency_limit": 1,
+                "auto_resume_on_approval": True,
+            },
+        }
+    )
     step = _make_step()
     agent = _make_agent(permission_profile_id="perm-1")
 
@@ -1719,7 +1729,17 @@ async def test_enforce_action_runtime_permissions_allows_preapproved_file_write(
     from libs.permissions.enforcement import PolicyResult
 
     executor = SequentialExecutor(AsyncMock(), AsyncMock())
-    run = _make_run(config={"workspace_id": "ws-1"})
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "permission_profile_id": "perm-runtime",
+            "queue_policy": {
+                "bucket": "work-item:root-1",
+                "concurrency_limit": 1,
+                "auto_resume_on_approval": True,
+            },
+        }
+    )
     step = _make_step()
     agent = _make_agent(permission_profile_id="perm-1")
 
@@ -1764,7 +1784,17 @@ async def test_execute_run_pauses_when_file_write_requires_approval(
 
     from libs.permissions.enforcement import PolicyResult
 
-    run = _make_run(config={"workspace_id": "ws-1"})
+    run = _make_run(
+        config={
+            "workspace_id": "ws-1",
+            "permission_profile_id": "perm-runtime",
+            "queue_policy": {
+                "bucket": "work-item:root-1",
+                "concurrency_limit": 1,
+                "auto_resume_on_approval": True,
+            },
+        }
+    )
     run.user_task = "Обнови файл конфигурации"
     step = _make_step(instruction="Обнови файл конфигурации")
     agents = {
@@ -1802,6 +1832,9 @@ async def test_execute_run_pauses_when_file_write_requires_approval(
     assert step.status == StepStatus.PAUSED
     assert run.blocked_reason == "Action 'system.file.write' requires approval"
     create_approval.assert_awaited_once()
+    approval_payload = create_approval.await_args.kwargs["request_payload"]
+    assert approval_payload["permission_profile_id"] == "perm-runtime"
+    assert approval_payload["queue_policy"]["bucket"] == "work-item:root-1"
 
 
 def test_default_requested_artifact_filename_uses_step_title() -> None:

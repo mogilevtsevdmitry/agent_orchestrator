@@ -86,7 +86,10 @@ async def test_execute_step_helper_calls_executor_step_method(db_session, monkey
             step_model.status = StepStatus.COMPLETED
             await self._session.commit()
 
-    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://"))
+    monkeypatch.setattr(
+        "libs.domain.config.get_settings",
+        lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"),
+    )
     monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
     monkeypatch.setattr("libs.registry.service.AgentRegistryService", FakeRegistry)
     monkeypatch.setattr("libs.runtime.llm_service.LLMService", lambda settings: SimpleNamespace(settings=settings))
@@ -147,13 +150,21 @@ async def test_execute_run_helper_requeues_graph_follow_up(db_session, monkeypat
         def _is_graph_pipeline(self, run_model: RunModel) -> bool:
             return True
 
-    enqueue = Mock()
-    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://"))
+    dispatch = Mock()
+    acquire = AsyncMock(return_value=True)
+    release = AsyncMock()
+    monkeypatch.setattr(
+        "libs.domain.config.get_settings",
+        lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"),
+    )
     monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
     monkeypatch.setattr("libs.registry.service.AgentRegistryService", FakeRegistry)
     monkeypatch.setattr("libs.runtime.llm_service.LLMService", lambda settings: SimpleNamespace(settings=settings))
     monkeypatch.setattr("libs.engine.executor.SequentialExecutor", FakeExecutor)
-    monkeypatch.setattr(step_tasks, "enqueue_run_execution", enqueue)
+    monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", acquire)
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.release", release)
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
 
     result = await step_tasks._execute_run("run-graph")
 
@@ -163,4 +174,59 @@ async def test_execute_run_helper_requeues_graph_follow_up(db_session, monkeypat
         "current_node_id": "end-1",
         "queued_followup": True,
     }
-    enqueue.assert_called_once_with("run-graph")
+    dispatch.assert_called_once_with("run-graph", queue_name="default")
+
+
+@pytest.mark.asyncio
+async def test_execute_run_defers_when_bucket_limit_is_reached(db_session, monkeypatch):
+    run = RunModel(
+        id="run-bucket",
+        user_task="Build feature",
+        status=RunStatus.READY,
+        config={
+            "queue_policy": {
+                "queue": "high",
+                "bucket": "program-1",
+                "concurrency_limit": 1,
+                "requeue_delay_seconds": 9,
+            }
+        },
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    class SessionContext:
+        def __init__(self, session):
+            self._session = session
+
+        async def __aenter__(self):
+            return self._session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr("libs.domain.config.get_settings", lambda: SimpleNamespace(database_url="sqlite+aiosqlite://", redis_url="redis://localhost:6379/0"))
+    monkeypatch.setattr("libs.domain.db.base.get_session_factory", lambda _url: (lambda: SessionContext(db_session)))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.acquire", AsyncMock(return_value=False))
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.close", AsyncMock())
+
+    release = AsyncMock()
+    dispatch = Mock()
+    executor = Mock()
+    monkeypatch.setattr("libs.runtime.queue_policy.RedisConcurrencyBucketManager.release", release)
+    monkeypatch.setattr(step_tasks, "_dispatch_run_execution", dispatch)
+    monkeypatch.setattr("libs.engine.executor.SequentialExecutor", executor)
+
+    result = await step_tasks._execute_run("run-bucket")
+
+    assert result == {
+        "run_id": "run-bucket",
+        "status": "ready",
+        "current_node_id": None,
+        "queued_followup": True,
+        "deferred": True,
+        "bucket": "program-1",
+    }
+    dispatch.assert_called_once_with("run-bucket", queue_name="high", countdown=9)
+    executor.assert_not_called()
+    release.assert_not_awaited()
