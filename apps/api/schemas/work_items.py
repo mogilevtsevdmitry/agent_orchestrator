@@ -63,6 +63,43 @@ class WorkItemTreeResponse(BaseModel):
     summary: WorkItemTreeSummaryResponse
 
 
+class WorkItemOrchestrationSummaryResponse(BaseModel):
+    work_item_id: str
+    aggregate_status: str
+    total_items: int
+    leaf_items: int
+    runnable_leaf_items: int
+    blocked_leaf_items: int
+    linked_runs: int
+    work_item_statuses: dict[str, int] = {}
+    run_statuses: dict[str, int] = {}
+
+
+class WorkItemSpawnedRunResponse(BaseModel):
+    work_item_id: str
+    run_id: str
+    parent_run_id: str | None = None
+    root_run_id: str | None = None
+    status: str
+
+
+class OrchestrateWorkItemRequest(BaseModel):
+    agent: str | None = None
+    execution_mode: str | None = None
+    dispatch_runs: bool = True
+    leaf_only: bool = True
+    max_runs: int = 20
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class OrchestrateWorkItemResponse(BaseModel):
+    root_work_item_id: str
+    aggregate_status: str
+    runnable_leaf_items: int
+    spawned_runs: list[WorkItemSpawnedRunResponse] = []
+    synced_items: int = 0
+
+
 class RunTreeNodeResponse(BaseModel):
     id: str
     user_task: str

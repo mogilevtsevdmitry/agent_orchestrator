@@ -7,6 +7,7 @@ import uuid
 import pytest
 
 from libs.domain.db.models import RunModel, WorkItemModel, WorkspaceModel
+from libs.registry.service import AgentRegistryService
 
 
 def _override_db(db_session):
@@ -71,6 +72,19 @@ async def _seed_run_tree(db_session, workspace_id: str) -> tuple[str, str, str]:
     )
     await db_session.commit()
     return parent_id, child_id, grandchild_id
+
+
+async def _seed_agent(db_session, name: str = "Frontend Developer") -> str:
+    svc = AgentRegistryService(db_session)
+    agent = await svc.create(
+        name=name,
+        model_name="gpt-4o-mini",
+        temperature=0.3,
+        max_tokens=4096,
+        enabled=True,
+        workspace_id=None,
+    )
+    return agent.name
 
 
 @pytest.mark.asyncio
@@ -175,3 +189,98 @@ class TestWorkItemApi:
         assert data["summary"]["statuses"]["running"] == 1
         assert data["root"]["children"][0]["id"] == child_run_id
         assert data["root"]["children"][0]["children"][0]["id"] == grandchild_id
+
+    async def test_work_item_orchestration_fan_out_and_sync(self, api_client, db_session):
+        _override_db(db_session)
+        workspace_id = await _seed_workspace(db_session, "ws-4")
+        root_run_id, _, _ = await _seed_run_tree(db_session, workspace_id)
+        await _seed_agent(db_session, "Frontend Developer")
+
+        root_item_id = str(uuid.uuid4())
+        epic_id = str(uuid.uuid4())
+        task_a_id = str(uuid.uuid4())
+        task_b_id = str(uuid.uuid4())
+        db_session.add(
+            WorkItemModel(
+                id=root_item_id,
+                workspace_id=workspace_id,
+                root_work_item_id=root_item_id,
+                run_id=root_run_id,
+                title="Program",
+                kind="program",
+                status="pending",
+                metadata_json={"orchestration": {"execution_mode": "direct", "agent": "Frontend Developer"}},
+            )
+        )
+        db_session.add(
+            WorkItemModel(
+                id=epic_id,
+                workspace_id=workspace_id,
+                parent_work_item_id=root_item_id,
+                root_work_item_id=root_item_id,
+                title="Epic",
+                kind="epic",
+                status="pending",
+            )
+        )
+        db_session.add(
+            WorkItemModel(
+                id=task_a_id,
+                workspace_id=workspace_id,
+                parent_work_item_id=epic_id,
+                root_work_item_id=root_item_id,
+                title="Task A",
+                kind="task",
+                status="pending",
+            )
+        )
+        db_session.add(
+            WorkItemModel(
+                id=task_b_id,
+                workspace_id=workspace_id,
+                parent_work_item_id=epic_id,
+                root_work_item_id=root_item_id,
+                title="Task B",
+                kind="task",
+                status="pending",
+                depends_on_json=[task_a_id],
+            )
+        )
+        await db_session.commit()
+
+        summary_resp = await api_client.get(f"/api/v1/work-items/{root_item_id}/orchestration")
+        assert summary_resp.status_code == 200
+        summary = summary_resp.json()
+        assert summary["runnable_leaf_items"] == 1
+        assert summary["linked_runs"] == 1
+
+        orchestrate_resp = await api_client.post(f"/api/v1/work-items/{root_item_id}/orchestrate", json={})
+        assert orchestrate_resp.status_code == 200
+        orchestration = orchestrate_resp.json()
+        assert len(orchestration["spawned_runs"]) == 1
+        spawned_run = orchestration["spawned_runs"][0]
+        assert spawned_run["work_item_id"] == task_a_id
+        assert spawned_run["parent_run_id"] == root_run_id
+        assert spawned_run["status"] == "ready"
+
+        task_a = await db_session.get(WorkItemModel, task_a_id)
+        assert task_a is not None
+        assert task_a.run_id == spawned_run["run_id"]
+
+        run = await db_session.get(RunModel, spawned_run["run_id"])
+        assert run is not None
+        run.status = "completed"
+        await db_session.commit()
+
+        sync_resp = await api_client.post(f"/api/v1/work-items/{root_item_id}/sync-status")
+        assert sync_resp.status_code == 200
+        synced = sync_resp.json()
+        assert synced["runnable_leaf_items"] == 1
+        assert synced["run_statuses"]["completed"] >= 1
+
+        second_orchestration_resp = await api_client.post(f"/api/v1/work-items/{root_item_id}/orchestrate", json={})
+        assert second_orchestration_resp.status_code == 200
+        second = second_orchestration_resp.json()
+        assert len(second["spawned_runs"]) == 1
+        assert second["spawned_runs"][0]["work_item_id"] == task_b_id
+        assert second["spawned_runs"][0]["parent_run_id"] == root_run_id
