@@ -99,6 +99,7 @@ class SequentialExecutor:
                     emitter=emitter,
                     approval_service=approval_service,
                     budget_guard=budget_guard,
+                    max_nodes=1,
                 )
             else:
                 await self._execute_linear_pipeline(
@@ -114,10 +115,19 @@ class SequentialExecutor:
             # All steps completed
             if run.status == RunStatus.RUNNING:
                 if self._is_graph_pipeline(run):
-                    self._set_graph_runtime_current_node(run, None)
-                run.status = RunStatus.COMPLETED
-                run.finished_at = datetime.now(UTC)
-                emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
+                    if self._get_graph_runtime_current_node(run) is None:
+                        self._set_graph_runtime_current_node(run, None)
+                        run.status = RunStatus.COMPLETED
+                        run.finished_at = datetime.now(UTC)
+                        emitter.emit(
+                            EventType.RUN_STATUS_CHANGED,
+                            run_id=run_id,
+                            payload={"status": "completed"},
+                        )
+                else:
+                    run.status = RunStatus.COMPLETED
+                    run.finished_at = datetime.now(UTC)
+                    emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
         except ExecutionError as exc:
             if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
@@ -373,6 +383,7 @@ class SequentialExecutor:
         emitter: EventEmitter,
         approval_service: ApprovalService,
         budget_guard: BudgetGuard | None,
+        max_nodes: int | None = None,
     ) -> None:
         run_id = run.id
         pipeline = run.pipeline if isinstance(run.pipeline, dict) else {}
@@ -421,9 +432,10 @@ class SequentialExecutor:
         max_transitions = self._graph_transition_limit(run, pipeline)
         same_false_limit = self._graph_same_condition_false_limit(run, pipeline)
         transition_count = self._get_graph_runtime_transition_count(run)
-        previous_node_id: str | None = None
-        condition_last_signature: dict[str, str] = {}
-        condition_repeat_count: dict[str, int] = {}
+        previous_node_id = self._get_graph_runtime_previous_node(run)
+        condition_last_signature = self._get_graph_runtime_condition_signatures(run)
+        condition_repeat_count = self._get_graph_runtime_condition_repeat_counts(run)
+        processed_nodes = 0
 
         while current_node_id:
             await self._sync_external_run_state(run)
@@ -467,7 +479,12 @@ class SequentialExecutor:
                 transition_count += 1
                 self._set_graph_runtime_transition_count(run, transition_count)
                 previous_node_id = current_node_id
+                self._set_graph_runtime_previous_node(run, previous_node_id)
                 current_node_id = next_node_id
+                self._set_graph_runtime_current_node(run, current_node_id)
+                processed_nodes += 1
+                if max_nodes is not None and processed_nodes >= max_nodes:
+                    break
                 continue
 
             if node_type == "end":
@@ -505,7 +522,9 @@ class SequentialExecutor:
                         run_id=run_id,
                         payload={"status": "paused"},
                     )
+                self._set_graph_runtime_previous_node(run, current_node_id)
                 self._set_graph_runtime_current_node(run, None)
+                processed_nodes += 1
                 break
 
             step_model = StepModel(
@@ -617,6 +636,11 @@ class SequentialExecutor:
                     if condition_result:
                         condition_last_signature.pop(current_node_id, None)
                         condition_repeat_count.pop(current_node_id, None)
+                        self._set_graph_runtime_condition_state(
+                            run,
+                            signatures=condition_last_signature,
+                            repeat_counts=condition_repeat_count,
+                        )
                     elif not blocking_reason:
                         signature = self._condition_false_signature(previous_output)
                         if condition_last_signature.get(current_node_id) == signature:
@@ -643,6 +667,11 @@ class SequentialExecutor:
                                 f"for node '{current_node_id}' {condition_repeat_count[current_node_id]} times."
                                 f"{details}"
                             )
+                        self._set_graph_runtime_condition_state(
+                            run,
+                            signatures=condition_last_signature,
+                            repeat_counts=condition_repeat_count,
+                        )
 
                 elif node_type == "approval":
                     gate_state = await self._handle_approval_gate(
@@ -737,7 +766,12 @@ class SequentialExecutor:
             transition_count += 1
             self._set_graph_runtime_transition_count(run, transition_count)
             previous_node_id = current_node_id
+            self._set_graph_runtime_previous_node(run, previous_node_id)
             current_node_id = next_node_id
+            self._set_graph_runtime_current_node(run, current_node_id)
+            processed_nodes += 1
+            if max_nodes is not None and processed_nodes >= max_nodes:
+                break
 
     async def _get_run(self, run_id: str) -> RunModel | None:
         result = await self.session.execute(select(RunModel).where(RunModel.id == run_id))
@@ -5792,28 +5826,19 @@ class SequentialExecutor:
         raise ExecutionError(f"GitHub API error ({response.status_code}): {message}")
 
     def _get_graph_runtime_current_node(self, run: RunModel) -> str | None:
-        if not isinstance(run.config, dict):
-            return None
-        runtime = run.config.get("__graph_runtime__")
-        if not isinstance(runtime, dict):
-            return None
+        runtime = self._graph_runtime_payload(run)
         node_id = runtime.get("current_node_id")
         return str(node_id) if node_id else None
 
     def _set_graph_runtime_current_node(self, run: RunModel, node_id: str | None) -> None:
         config = dict(run.config or {})
-        runtime = config.get("__graph_runtime__")
-        runtime_payload: dict[str, Any] = dict(runtime) if isinstance(runtime, dict) else {}
+        runtime_payload = self._graph_runtime_payload(run)
         runtime_payload["current_node_id"] = node_id
         config["__graph_runtime__"] = runtime_payload
         run.config = config  # type: ignore[assignment]
 
     def _get_graph_runtime_transition_count(self, run: RunModel) -> int:
-        if not isinstance(run.config, dict):
-            return 0
-        runtime = run.config.get("__graph_runtime__")
-        if not isinstance(runtime, dict):
-            return 0
+        runtime = self._graph_runtime_payload(run)
         raw = runtime.get("transition_count", 0)
         try:
             return max(int(raw), 0)
@@ -5822,11 +5847,62 @@ class SequentialExecutor:
 
     def _set_graph_runtime_transition_count(self, run: RunModel, count: int) -> None:
         config = dict(run.config or {})
-        runtime = config.get("__graph_runtime__")
-        runtime_payload: dict[str, Any] = dict(runtime) if isinstance(runtime, dict) else {}
+        runtime_payload = self._graph_runtime_payload(run)
         runtime_payload["transition_count"] = max(int(count), 0)
         config["__graph_runtime__"] = runtime_payload
         run.config = config  # type: ignore[assignment]
+
+    def _get_graph_runtime_previous_node(self, run: RunModel) -> str | None:
+        runtime = self._graph_runtime_payload(run)
+        node_id = runtime.get("previous_node_id")
+        return str(node_id) if node_id else None
+
+    def _set_graph_runtime_previous_node(self, run: RunModel, node_id: str | None) -> None:
+        config = dict(run.config or {})
+        runtime_payload = self._graph_runtime_payload(run)
+        runtime_payload["previous_node_id"] = node_id
+        config["__graph_runtime__"] = runtime_payload
+        run.config = config  # type: ignore[assignment]
+
+    def _get_graph_runtime_condition_signatures(self, run: RunModel) -> dict[str, str]:
+        runtime = self._graph_runtime_payload(run)
+        value = runtime.get("condition_last_signature")
+        if not isinstance(value, dict):
+            return {}
+        return {str(key): str(item) for key, item in value.items()}
+
+    def _get_graph_runtime_condition_repeat_counts(self, run: RunModel) -> dict[str, int]:
+        runtime = self._graph_runtime_payload(run)
+        value = runtime.get("condition_repeat_count")
+        if not isinstance(value, dict):
+            return {}
+        result: dict[str, int] = {}
+        for key, item in value.items():
+            try:
+                result[str(key)] = int(item)
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def _set_graph_runtime_condition_state(
+        self,
+        run: RunModel,
+        *,
+        signatures: dict[str, str],
+        repeat_counts: dict[str, int],
+    ) -> None:
+        config = dict(run.config or {})
+        runtime_payload = self._graph_runtime_payload(run)
+        runtime_payload["condition_last_signature"] = dict(signatures)
+        runtime_payload["condition_repeat_count"] = {key: int(value) for key, value in repeat_counts.items()}
+        config["__graph_runtime__"] = runtime_payload
+        run.config = config  # type: ignore[assignment]
+
+    def _graph_runtime_payload(self, run: RunModel) -> dict[str, Any]:
+        if not isinstance(run.config, dict):
+            return {}
+        runtime = run.config.get("__graph_runtime__")
+        return dict(runtime) if isinstance(runtime, dict) else {}
 
     def _graph_transition_limit(self, run: RunModel, pipeline: dict[str, Any]) -> int:
         # Keep the default deterministic and cost-safe for accidental loops.

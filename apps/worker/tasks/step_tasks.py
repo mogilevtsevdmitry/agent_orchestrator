@@ -69,10 +69,26 @@ async def _execute_run(run_id: str) -> dict:
         llm = LLMService(settings=settings)
         executor = SequentialExecutor(session, llm)
         await executor.execute_run(run_id, agents_map)
-        result = await session.execute(select(RunModel.status).where(RunModel.id == run_id))
-        status = result.scalar_one_or_none() or "unknown"
+        result = await session.execute(select(RunModel).where(RunModel.id == run_id))
+        run = result.scalar_one_or_none()
+        status = run.status if run else "unknown"
+        current_node_id = None
+        if run and isinstance(run.config, dict):
+            runtime = run.config.get("__graph_runtime__")
+            if isinstance(runtime, dict):
+                node_id = runtime.get("current_node_id")
+                current_node_id = str(node_id) if node_id else None
+        needs_followup = bool(run and executor._is_graph_pipeline(run) and str(status) == "running" and current_node_id)
 
-    return {"run_id": run_id, "status": str(status)}
+    if needs_followup:
+        enqueue_run_execution(run_id)
+
+    return {
+        "run_id": run_id,
+        "status": str(status),
+        "current_node_id": current_node_id,
+        "queued_followup": needs_followup,
+    }
 
 
 async def _execute_step(run_id: str, step_id: str) -> dict:
