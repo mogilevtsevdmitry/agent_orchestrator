@@ -35,9 +35,10 @@ class ContextBuilder:
         if system_prompt:
             messages.append(LLMMessage(role="system", content=system_prompt))
 
-        # Prior step outputs as context
+        # Prior step outputs as context (truncated to avoid token overflow)
         if prior_outputs:
-            context_text = "\n\n---\n\n".join(prior_outputs)
+            truncated = [self._truncate_prior_output(o) for o in prior_outputs]
+            context_text = "\n\n---\n\n".join(truncated)
             messages.append(
                 LLMMessage(
                     role="user",
@@ -80,6 +81,21 @@ class ContextBuilder:
             )
 
         return messages
+
+    # Max characters per prior output to avoid token overflow in long pipelines
+    _MAX_PRIOR_OUTPUT_CHARS = 6000
+
+    @staticmethod
+    def _truncate_prior_output(text: str, max_chars: int = 6000) -> str:
+        """Truncate a prior step output, keeping the beginning and end."""
+        if len(text) <= max_chars:
+            return text
+        half = max_chars // 2
+        return (
+            text[:half]
+            + "\n\n... [сокращено для контекста — полный отчёт доступен в артефактах] ...\n\n"
+            + text[-half:]
+        )
 
     @staticmethod
     def _load_system_prompt(agent: AgentSchema) -> str:

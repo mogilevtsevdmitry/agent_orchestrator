@@ -64,7 +64,19 @@ async def _resolve_run_dispatch_queue(run_id: str) -> str:
 
 def enqueue_run_execution(run_id: str, *, countdown: int = 0, queue_name: str | None = None) -> None:
     """Send run execution task to Celery."""
-    resolved_queue = queue_name or _run_in_worker_loop(_resolve_run_dispatch_queue(run_id))
+    if queue_name:
+        resolved_queue = queue_name
+    else:
+        try:
+            asyncio.get_running_loop()
+            # We're inside an async context (e.g. FastAPI) — cannot use
+            # run_until_complete on a new loop safely.  Fall back to the
+            # default queue; the worker will resolve the actual queue at
+            # execution time if needed.
+            resolved_queue = "default"
+        except RuntimeError:
+            # No running loop — safe to spin up our own.
+            resolved_queue = _run_in_worker_loop(_resolve_run_dispatch_queue(run_id))
     _dispatch_run_execution(run_id, queue_name=resolved_queue, countdown=countdown)
 
 

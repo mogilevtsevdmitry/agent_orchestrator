@@ -50,6 +50,21 @@ class LLMService:
     ) -> LLMResponse:
         """Call LLM via LiteLLM and return normalized response with usage."""
         model_name = model or self.settings.default_model
+
+        # Route claude-cli provider to subprocess instead of litellm
+        is_claude_cli = (
+            kwargs.pop("_claude_cli", False)
+            or model_name.startswith("claude-cli/")
+        )
+        if is_claude_cli:
+            from libs.runtime.claude_cli_service import complete_via_cli
+            return await complete_via_cli(
+                messages=messages,
+                model=model_name,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
         formatted_messages = [{"role": m.role, "content": m.content} for m in messages]
         max_attempts = 3
 

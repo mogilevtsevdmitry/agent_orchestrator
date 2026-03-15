@@ -31,7 +31,7 @@ function StatCard({ icon: Icon, title, value, valueClassName }: CardProps) {
 export function SummaryCards({ runs, pendingApprovals, health }: SummaryCardsProps) {
   const { t } = useTranslation();
   const activeCount = runs.filter((r) =>
-    ["created", "planning", "ready", "running"].includes(r.status)
+    ["planning", "ready", "running"].includes(r.status)
   ).length;
   const pausedCount = runs.filter((r) => r.status === "paused").length;
 

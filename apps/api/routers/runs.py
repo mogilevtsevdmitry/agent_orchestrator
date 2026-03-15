@@ -22,7 +22,9 @@ from apps.api.schemas.requests import CreateRunRequest, ImproveTaskRequest
 from apps.api.schemas.responses import (
     ArtifactContentResponse,
     ArtifactResponse,
+    DecisionTraceResponse,
     EventResponse,
+    ExecutionSummaryResponse,
     ImproveTaskResponse,
     LogEventResponse,
     RunDetailResponse,
@@ -34,6 +36,7 @@ from apps.api.schemas.work_items import RunTreeNodeResponse, RunTreeResponse, Ru
 from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ArtifactModel,
+    DecisionTraceModel,
     EventModel,
     GitHubConnectionModel,
     LedgerEventModel,
@@ -182,6 +185,8 @@ async def create_run(
 
     run_config = dict(body.config or {})
     run_config.setdefault("task_intent", task_intent)
+    if body.autonomy_mode:
+        run_config["autonomy_mode"] = body.autonomy_mode
     if allows_validation_without_implementation(body.user_task):
         run_config.setdefault("allow_validation_without_implementation", True)
 
@@ -1633,3 +1638,95 @@ async def _queue_run_execution(
         )
         await db.commit()
         raise HTTPException(status_code=503, detail="Failed to dispatch run execution") from exc
+
+
+# ── Decision Trace Endpoints ────────────────────────
+
+
+def _decision_response(d: DecisionTraceModel) -> DecisionTraceResponse:
+    return DecisionTraceResponse(
+        id=d.id,
+        run_id=d.run_id,
+        step_id=d.step_id,
+        decision_type=d.decision_type,
+        summary=d.summary,
+        reasoning=d.reasoning,
+        alternatives=d.alternatives if isinstance(d.alternatives, list) else [],
+        confidence=d.confidence,
+        risk_level=d.risk_level,
+        context=d.context if isinstance(d.context, dict) else {},
+        autonomy_mode=d.autonomy_mode or "assisted",
+        created_at=d.created_at,
+    )
+
+
+@router.get("/{run_id}/decisions", response_model=list[DecisionTraceResponse])
+async def get_run_decisions(
+    run_id: str,
+    decision_type: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> list[DecisionTraceResponse]:
+    await _get_run_or_404(run_id, db, tenant_context)
+    stmt = (
+        select(DecisionTraceModel)
+        .where(DecisionTraceModel.run_id == run_id)
+        .order_by(DecisionTraceModel.created_at)
+    )
+    if decision_type:
+        stmt = stmt.where(DecisionTraceModel.decision_type == decision_type)
+    result = await db.execute(stmt)
+    return [_decision_response(d) for d in result.scalars().all()]
+
+
+@router.get("/{run_id}/summary", response_model=ExecutionSummaryResponse)
+async def get_run_summary(
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    tenant_context: TenantContext | None = Depends(get_tenant_context),
+) -> ExecutionSummaryResponse:
+    run = await _get_run_or_404(run_id, db, tenant_context)
+
+    result = await db.execute(
+        select(DecisionTraceModel)
+        .where(DecisionTraceModel.run_id == run_id)
+        .order_by(DecisionTraceModel.created_at)
+    )
+    decisions = result.scalars().all()
+
+    # Build plan summary from interpretation + pipeline decisions
+    plan_parts: list[str] = []
+    for d in decisions:
+        if d.decision_type in ("task_interpretation", "pipeline_generation"):
+            plan_parts.append(d.summary)
+
+    # Key decisions: all with risk_level >= medium
+    key_risk_levels = {"medium", "high", "critical"}
+    key_decisions = [
+        _decision_response(d)
+        for d in decisions
+        if d.risk_level in key_risk_levels
+    ]
+
+    # Risks from high/critical decisions
+    risks = [
+        d.summary
+        for d in decisions
+        if d.risk_level in ("high", "critical")
+    ]
+
+    # Result from completion assessment or run status
+    result_summary = str(run.status)
+    for d in reversed(decisions):
+        if d.decision_type == "completion_assessment":
+            result_summary = d.summary
+            break
+
+    return ExecutionSummaryResponse(
+        run_id=run_id,
+        goal=run.user_task,
+        plan_summary="; ".join(plan_parts) if plan_parts else "",
+        key_decisions=key_decisions,
+        risks=risks,
+        result_summary=result_summary,
+    )

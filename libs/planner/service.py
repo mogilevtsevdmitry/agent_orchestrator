@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from libs.domain.enums import DecisionType, RiskLevel
 from libs.domain.schemas import AgentSchema
 from libs.planner.prompts import PLANNER_SYSTEM_PROMPT
 from libs.planner.validator import PipelineValidationError, PipelineValidator
 from libs.runtime.llm_models import LLMMessage
 from libs.runtime.llm_service import LLMService
+
+if TYPE_CHECKING:
+    from libs.observability.decisions import DecisionEmitter
 
 
 class PlannerService:
@@ -28,6 +32,7 @@ class PlannerService:
         user_task: str,
         agents: dict[str, AgentSchema],
         model: str = "gpt-4o-mini",
+        decision_emitter: DecisionEmitter | None = None,
     ) -> dict[str, Any]:
         """Generate a pipeline plan for the given task."""
         # Build agent descriptions for the prompt
@@ -40,6 +45,15 @@ class PlannerService:
                 content=f"Available agents:\n{agents_description}\n\nTask: {user_task}",
             ),
         ]
+
+        if decision_emitter:
+            decision_emitter.emit(
+                DecisionType.TASK_INTERPRETATION,
+                summary=f"Interpreting task: {user_task[:100]}",
+                reasoning=f"Decomposing user task into executable pipeline using {len(agents)} available agents",
+                context={"agent_count": len(agents), "model": model},
+                risk_level=RiskLevel.LOW,
+            )
 
         response = await self.llm.complete(
             messages=messages,
@@ -54,6 +68,18 @@ class PlannerService:
         errors = self.validator.validate(plan, agents)
         if errors:
             raise PipelineValidationError(errors)
+
+        if decision_emitter:
+            nodes = plan.get("nodes", plan.get("steps", []))
+            agent_names = [n.get("agent_name", "") for n in nodes if isinstance(n, dict)]
+            decision_emitter.emit(
+                DecisionType.PIPELINE_GENERATION,
+                summary=f"Generated pipeline with {len(nodes)} steps",
+                reasoning=f"Task decomposed into {len(nodes)} sequential steps using agents: {', '.join(agent_names)}",
+                context={"step_count": len(nodes), "agents_used": agent_names},
+                confidence=0.85,
+                risk_level=RiskLevel.LOW,
+            )
 
         return plan
 

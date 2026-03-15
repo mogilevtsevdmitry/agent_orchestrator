@@ -58,6 +58,7 @@ class ProviderType(StrEnum):
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
     OLLAMA = "ollama"
+    CLAUDE_CLI = "claude_cli"
     CUSTOM = "custom"
 
 
@@ -208,3 +209,27 @@ class EventType(StrEnum):
     RATE_LIMIT_DETECTED = "rate_limit_detected"
     BUDGET_WARNING = "budget_warning"
     BUDGET_EXCEEDED = "budget_exceeded"
+
+
+class DecisionType(StrEnum):
+    TASK_INTERPRETATION = "task_interpretation"
+    AGENT_SELECTION = "agent_selection"
+    PIPELINE_GENERATION = "pipeline_generation"
+    TOOL_SELECTION = "tool_selection"
+    APPROVAL_REQUIRED = "approval_required"
+    RETRY_DECISION = "retry_decision"
+    REPLAN_DECISION = "replan_decision"
+    COMPLETION_ASSESSMENT = "completion_assessment"
+
+
+class AutonomyMode(StrEnum):
+    MANUAL = "manual"
+    ASSISTED = "assisted"
+    AUTONOMOUS = "autonomous"
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  BookmarkPlus,
   CheckCircle2,
   FileUp,
   GitBranch,
@@ -13,6 +14,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import type {
   AgentDetailResponse,
@@ -22,8 +24,11 @@ import type {
 import { api } from "@/lib/api-client";
 import {
   useCreatePipeline,
+  useCreatePipelineTemplate,
+  usePipelineTemplates,
   useRunPipeline,
   useUpdatePipeline,
+  useUsePipelineTemplate,
   useValidatePipeline,
 } from "@/hooks/use-pipelines";
 import { cn } from "@/lib/utils";
@@ -298,6 +303,9 @@ export function VisualPipelineBuilder({
   const updatePipelineMutation = useUpdatePipeline();
   const validatePipelineMutation = useValidatePipeline();
   const runPipelineMutation = useRunPipeline();
+  const pipelineTemplatesQuery = usePipelineTemplates();
+  const createTemplateMutation = useCreatePipelineTemplate();
+  const useTemplateMutation = useUsePipelineTemplate();
 
   const [pipelineId, setPipelineId] = useState<string | null>(null);
   const [pipelineName, setPipelineName] = useState("Visual Pipeline");
@@ -314,6 +322,9 @@ export function VisualPipelineBuilder({
   const [connectDrag, setConnectDrag] = useState<ConnectDragState | null>(null);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [showTemplateDialog, setShowTemplateDialog] = useState(false);
+  const [templateFormName, setTemplateFormName] = useState("");
+  const [templateFormDescription, setTemplateFormDescription] = useState("");
 
   const [serverValidationErrors, setServerValidationErrors] = useState<string[]>([]);
   const [serverValidationWarnings, setServerValidationWarnings] = useState<string[]>([]);
@@ -887,6 +898,61 @@ export function VisualPipelineBuilder({
     updatePipelineMutation,
   ]);
 
+  const saveAsTemplate = useCallback(async () => {
+    if (!templateFormName.trim()) {
+      toast.error(t("createRun.templateName"));
+      return;
+    }
+
+    try {
+      await createTemplateMutation.mutateAsync({
+        name: templateFormName.trim(),
+        description: templateFormDescription.trim(),
+        nodes,
+        edges,
+      });
+      toast.success(t("createRun.templateSaved"));
+      setShowTemplateDialog(false);
+      setTemplateFormName("");
+      setTemplateFormDescription("");
+    } catch {
+      toast.error(t("createRun.templateSaveFailed"));
+    }
+  }, [createTemplateMutation, edges, nodes, t, templateFormName, templateFormDescription]);
+
+  const loadTemplate = useCallback(async (templateId: string) => {
+    if (nodes.length > 0) {
+      const ok = window.confirm(t("createRun.loadTemplateConfirm"));
+      if (!ok) return;
+    }
+    try {
+      const pipeline = await useTemplateMutation.mutateAsync(templateId);
+      pushCurrentStateToUndo();
+      setNodes(pipeline.nodes);
+      setEdges(pipeline.edges);
+      setPipelineId(pipeline.id);
+      setPipelineName(pipeline.name);
+      setPipelineDescription(pipeline.description);
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setConnectSourceNodeId(null);
+      setConnectDrag(null);
+      setServerValidationErrors([]);
+      setServerValidationWarnings([]);
+      nodeCounter.current = 20;
+      edgeCounter.current = 20;
+      toast.success(t("createRun.templateLoaded"));
+    } catch {
+      toast.error(t("createRun.templateLoadFailed"));
+    }
+  }, [nodes.length, t, useTemplateMutation, pushCurrentStateToUndo]);
+
+  const openTemplateDialog = useCallback(() => {
+    setTemplateFormName(pipelineName ? `${pipelineName} (${t("createRun.saveAsTemplate").toLowerCase()})` : "");
+    setTemplateFormDescription(pipelineDescription);
+    setShowTemplateDialog(true);
+  }, [pipelineName, pipelineDescription, t]);
+
   const handleValidate = useCallback(async () => {
     if (localValidation.errors.length > 0) {
       toast.error(t("createRun.pipelineInvalid"));
@@ -1377,6 +1443,31 @@ export function VisualPipelineBuilder({
             {t("createRun.templateDevQaPr")}
           </button>
 
+          {/* My Templates section */}
+          <div className="pt-3 mt-1 border-t border-border">
+            <p className="text-xs uppercase tracking-wide text-muted-foreground mb-2">{t("createRun.myTemplates")}</p>
+            {pipelineTemplatesQuery.isLoading ? (
+              <p className="text-xs text-muted-foreground animate-pulse">...</p>
+            ) : (pipelineTemplatesQuery.data ?? []).length === 0 ? (
+              <p className="text-xs text-muted-foreground">{t("createRun.noTemplates")}</p>
+            ) : (
+              <div className="space-y-1.5">
+                {(pipelineTemplatesQuery.data ?? []).map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => void loadTemplate(tpl.id)}
+                    disabled={isBusy}
+                    className="w-full rounded-md border border-primary/40 bg-primary/5 px-3 py-2 text-left text-sm hover:bg-primary/10 disabled:opacity-50 truncate"
+                    title={tpl.description || tpl.name}
+                  >
+                    {tpl.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="pt-3 mt-3 border-t border-border space-y-2">
             <label className="block text-xs text-muted-foreground">{t("createRun.pipelineName")}</label>
             <input
@@ -1799,6 +1890,15 @@ export function VisualPipelineBuilder({
             </button>
             <button
               type="button"
+              onClick={openTemplateDialog}
+              disabled={isBusy || nodes.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs hover:bg-muted disabled:opacity-50"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              {t("createRun.saveAsTemplate")}
+            </button>
+            <button
+              type="button"
               onClick={handleRun}
               disabled={isBusy}
               className="inline-flex items-center gap-1.5 rounded-md bg-primary text-primary-foreground px-2.5 py-1.5 text-xs hover:bg-primary/90 disabled:opacity-50"
@@ -2170,6 +2270,51 @@ export function VisualPipelineBuilder({
           )}
         </div>
       </div>
+
+      {/* Save as Template Dialog */}
+      <Dialog.Root open={showTemplateDialog} onOpenChange={setShowTemplateDialog}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 bg-black/50 z-50" />
+          <Dialog.Content className="fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 w-full max-w-md rounded-xl border bg-card p-6 shadow-lg">
+            <Dialog.Title className="text-lg font-semibold">{t("createRun.saveAsTemplateTitle")}</Dialog.Title>
+            <div className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t("createRun.templateName")}</label>
+                <input
+                  value={templateFormName}
+                  onChange={(e) => setTemplateFormName(e.target.value)}
+                  placeholder={t("createRun.templateNamePlaceholder")}
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                  autoFocus
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-muted-foreground mb-1">{t("createRun.templateDescription")}</label>
+                <textarea
+                  value={templateFormDescription}
+                  onChange={(e) => setTemplateFormDescription(e.target.value)}
+                  rows={3}
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm resize-none"
+                />
+              </div>
+            </div>
+            <div className="mt-6 flex justify-end gap-3">
+              <Dialog.Close asChild>
+                <button className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted">
+                  {t("shared.cancel")}
+                </button>
+              </Dialog.Close>
+              <button
+                onClick={() => void saveAsTemplate()}
+                disabled={createTemplateMutation.isPending || !templateFormName.trim()}
+                className="rounded-lg bg-primary text-primary-foreground px-4 py-2 text-sm font-medium hover:bg-primary/90 disabled:opacity-50"
+              >
+                {createTemplateMutation.isPending ? t("createRun.templateSaving") : t("createRun.saveAsTemplate")}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

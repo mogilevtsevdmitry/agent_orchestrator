@@ -12,7 +12,7 @@ interface ProviderFormDialogProps {
   provider?: ProviderResponse | null;
 }
 
-const PROVIDER_TYPES = ["openai", "anthropic", "openrouter", "ollama", "custom"];
+const PROVIDER_TYPES = ["openai", "anthropic", "openrouter", "ollama", "claude_cli", "custom"];
 const AUTH_MODES = ["api_key", "none", "oauth"];
 
 interface ProviderPreset {
@@ -61,6 +61,15 @@ const PROVIDER_PRESETS: Record<string, ProviderPreset> = {
     api_key_ref: "",
     default_model_name: "llama3.1",
     description: "Local models (Llama, Mistral, etc.)",
+  },
+  claude_cli: {
+    name: "Claude CLI",
+    type: "claude_cli",
+    base_url: "",
+    auth_mode: "none",
+    api_key_ref: "",
+    default_model_name: "sonnet",
+    description: "Claude via CLI (claude setup-token)",
   },
   custom: {
     name: "",

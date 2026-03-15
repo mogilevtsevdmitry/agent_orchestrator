@@ -58,3 +58,23 @@ export function useRunPipeline() {
     },
   });
 }
+
+export function useCreatePipelineTemplate() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (data: CreatePipelineRequest) => api.createPipelineTemplate(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["pipeline-templates"] });
+    },
+  });
+}
+
+export function useUsePipelineTemplate() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (templateId: string) => api.usePipelineTemplate(templateId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["pipelines"] });
+    },
+  });
+}

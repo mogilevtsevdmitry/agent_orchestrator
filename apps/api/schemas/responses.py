@@ -109,6 +109,30 @@ class LogEventResponse(BaseModel):
     created_at: datetime | None = None
 
 
+class DecisionTraceResponse(BaseModel):
+    id: str
+    run_id: str
+    step_id: str | None = None
+    decision_type: str
+    summary: str
+    reasoning: str
+    alternatives: list[dict[str, Any]] = []
+    confidence: float | None = None
+    risk_level: str | None = None
+    context: dict[str, Any] = {}
+    autonomy_mode: str = "assisted"
+    created_at: datetime | None = None
+
+
+class ExecutionSummaryResponse(BaseModel):
+    run_id: str
+    goal: str
+    plan_summary: str = ""
+    key_decisions: list[DecisionTraceResponse] = []
+    risks: list[str] = []
+    result_summary: str = ""
+
+
 class ArtifactResponse(BaseModel):
     id: str
     step_id: str

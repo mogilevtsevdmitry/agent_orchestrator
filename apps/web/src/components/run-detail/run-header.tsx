@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { PauseCircle, PlayCircle, RotateCcw, XCircle } from "lucide-react";
+import { Bot, PauseCircle, PlayCircle, RotateCcw, Shield, XCircle, Zap } from "lucide-react";
 import type { RunResponse } from "@/lib/api-client";
 import { RUN_ACTIONS } from "@/lib/constants";
 import { useTranslation } from "@/lib/i18n";
@@ -13,6 +13,24 @@ interface RunHeaderProps {
   run: RunResponse;
   failedStepId?: string | null;
   onAction: (action: string, comment?: string, stepId?: string) => void;
+}
+
+const AUTONOMY_CONFIG: Record<string, { icon: typeof Shield; label: string; className: string }> = {
+  manual: { icon: Shield, label: "Manual", className: "bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300" },
+  assisted: { icon: Zap, label: "Assisted", className: "bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300" },
+  autonomous: { icon: Bot, label: "Autonomous", className: "bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300" },
+};
+
+function AutonomyBadge({ mode }: { mode: string }) {
+  const config = AUTONOMY_CONFIG[mode];
+  if (!config) return null;
+  const Icon = config.icon;
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${config.className}`}>
+      <Icon className="h-3 w-3" />
+      {config.label}
+    </span>
+  );
 }
 
 export function RunHeader({ run, failedStepId, onAction }: RunHeaderProps) {
@@ -79,6 +97,9 @@ export function RunHeader({ run, failedStepId, onAction }: RunHeaderProps) {
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-3 mb-2">
           <StatusBadge status={run.status} size="md" />
+          {run.config?.autonomy_mode && (
+            <AutonomyBadge mode={run.config.autonomy_mode as string} />
+          )}
         </div>
         <h2 className="text-xl font-semibold leading-tight mb-3 break-words">
           {run.display_title || run.user_task}

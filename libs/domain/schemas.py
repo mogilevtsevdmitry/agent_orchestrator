@@ -11,11 +11,14 @@ from pydantic import BaseModel, Field
 from libs.domain.enums import (
     ApprovalStatus,
     AuthMode,
+    AutonomyMode,
+    DecisionType,
     EventType,
     FileScope,
     HealthStatus,
     NetworkMode,
     ProviderType,
+    RiskLevel,
     RunStatus,
     StepStatus,
     StepType,
@@ -318,4 +321,22 @@ class LogEventSchema(BaseModel):
     event_type: str = ""
     message: str
     payload_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_now)
+
+
+# ── Decision Trace ──────────────────────────────────
+
+
+class DecisionTraceSchema(BaseModel):
+    id: str = Field(default_factory=_uuid)
+    run_id: str
+    step_id: str | None = None
+    decision_type: DecisionType
+    summary: str
+    reasoning: str
+    alternatives: list[dict[str, Any]] = Field(default_factory=list)
+    confidence: float | None = None
+    risk_level: RiskLevel | None = None
+    context: dict[str, Any] = Field(default_factory=dict)
+    autonomy_mode: AutonomyMode = AutonomyMode.ASSISTED
     created_at: datetime = Field(default_factory=_now)

@@ -17,14 +17,16 @@ function getDefaultLanguage(): Language {
 }
 
 function getNestedValue(
-  obj: Record<string, Record<string, string>>,
+  obj: Record<string, unknown>,
   path: string,
 ): string {
-  const dot = path.indexOf(".");
-  if (dot === -1) return path;
-  const ns = path.slice(0, dot);
-  const key = path.slice(dot + 1);
-  return obj[ns]?.[key] ?? path;
+  const parts = path.split(".");
+  let current: unknown = obj;
+  for (const part of parts) {
+    if (current == null || typeof current !== "object") return path;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return typeof current === "string" ? current : path;
 }
 
 interface I18nContextValue {

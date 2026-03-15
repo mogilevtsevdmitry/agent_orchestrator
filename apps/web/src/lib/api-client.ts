@@ -75,6 +75,30 @@ export interface LogEventResponse {
   created_at: string | null;
 }
 
+export interface DecisionTraceResponse {
+  id: string;
+  run_id: string;
+  step_id: string | null;
+  decision_type: string;
+  summary: string;
+  reasoning: string;
+  alternatives: Record<string, unknown>[];
+  confidence: number | null;
+  risk_level: string | null;
+  context: Record<string, unknown>;
+  autonomy_mode: string;
+  created_at: string | null;
+}
+
+export interface ExecutionSummaryResponse {
+  run_id: string;
+  goal: string;
+  plan_summary: string;
+  key_decisions: DecisionTraceResponse[];
+  risks: string[];
+  result_summary: string;
+}
+
 export interface ArtifactResponse {
   id: string;
   step_id: string;
@@ -862,6 +886,8 @@ export const api = {
     return response.blob();
   },
   getRunUsage: (id: string) => request<UsageResponse>(`/api/v1/runs/${id}/usage`),
+  getRunDecisions: (id: string) => request<DecisionTraceResponse[]>(`/api/v1/runs/${id}/decisions`),
+  getRunSummary: (id: string) => request<ExecutionSummaryResponse>(`/api/v1/runs/${id}/summary`),
   retryRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/retry`, { method: "POST" }),
   replanRun: (id: string) => request<RunResponse>(`/api/v1/runs/${id}/replan`, { method: "POST" }),
 

@@ -14,15 +14,17 @@ import { EventsTab } from "./events-tab";
 import { LogsTab } from "./logs-tab";
 import { ArtifactsTab } from "./artifacts-tab";
 import { UsageTab } from "./usage-tab";
+import { WhyTab } from "./why-tab";
 import { cn } from "@/lib/utils";
 
-const TAB_KEYS = ["steps", "events", "logs", "artifacts", "usage"] as const;
+const TAB_KEYS = ["steps", "events", "logs", "artifacts", "usage", "why"] as const;
 const TAB_I18N: Record<string, string> = {
   steps: "runDetail.steps",
   events: "runDetail.events",
   logs: "runDetail.logs",
   artifacts: "runDetail.artifacts",
   usage: "runDetail.usage",
+  why: "runDetail.why",
 };
 
 export function RunDetailPage() {
@@ -183,6 +185,9 @@ export function RunDetailPage() {
         </Tabs.Content>
         <Tabs.Content value="usage">
           <UsageTab runId={run.id} />
+        </Tabs.Content>
+        <Tabs.Content value="why">
+          <WhyTab runId={run.id} />
         </Tabs.Content>
       </Tabs.Root>
     </div>

@@ -48,6 +48,7 @@ class CreateRunRequest(BaseModel):
     input_files: list[RunInputFile] = Field(default_factory=list, description="Additional input files")
     project_source: RunProjectSource | None = Field(None, description="Project source bootstrap")
     config: dict | None = Field(None, description="Run configuration overrides")
+    autonomy_mode: str | None = Field(None, description="Autonomy mode: manual, assisted, autonomous")
 
     @model_validator(mode="after")
     def validate_task_inputs(self) -> CreateRunRequest:

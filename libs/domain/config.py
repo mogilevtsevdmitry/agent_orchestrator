@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     litellm_api_base: str = ""
     litellm_api_key: str = ""
 
+    # Claude CLI — OAuth token for CLI-based provider
+    claude_cli_oauth_token: str = ""
+
     # API auth / tenancy
     auth_enabled: bool = False
     api_keys: str = ""

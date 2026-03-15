@@ -20,6 +20,7 @@ from libs.domain.config import get_settings
 from libs.domain.db.models import (
     ApprovalModel,
     ArtifactModel,
+    DecisionTraceModel,
     EventModel,
     GitHubConnectionModel,
     LedgerEventModel,
@@ -30,13 +31,23 @@ from libs.domain.db.models import (
     StepModel,
     WorkspaceModel,
 )
-from libs.domain.enums import ApprovalStatus, EventType, RunStatus, StepStatus, StepType
+from libs.domain.enums import (
+    ApprovalStatus,
+    AutonomyMode,
+    DecisionType,
+    EventType,
+    RiskLevel,
+    RunStatus,
+    StepStatus,
+    StepType,
+)
 from libs.domain.schemas import AgentSchema, StepSchema
 from libs.domain.task_intent import classify_task_intent
 from libs.engine.approval import ApprovalService
 from libs.engine.context_builder import ContextBuilder
 from libs.engine.policy_gate import ActionApprovalRequired, RuntimeActionPolicyGate
 from libs.engine.state_machine import RunStateMachine, StepStateMachine
+from libs.observability.decisions import DecisionEmitter
 from libs.observability.events import EventEmitter
 from libs.policies.engine import PolicyEngine, SpendLimitPolicy
 from libs.providers.service import ProviderService
@@ -72,6 +83,15 @@ class SequentialExecutor:
             action_signature=lambda action_type, action: self._action_signature(action_type, action),
         )
 
+    def _build_decision_emitter(self, run: RunModel) -> DecisionEmitter:
+        config = run.config if isinstance(run.config, dict) else {}
+        mode_str = config.get("autonomy_mode", "assisted")
+        try:
+            autonomy = AutonomyMode(mode_str)
+        except ValueError:
+            autonomy = AutonomyMode.ASSISTED
+        return DecisionEmitter(run_id=run.id, autonomy_mode=autonomy)
+
     async def execute_run(self, run_id: str, agents: dict[str, AgentSchema]) -> None:
         """Execute all steps of a run."""
         emitter = EventEmitter()
@@ -79,6 +99,8 @@ class SequentialExecutor:
         run = await self._get_run(run_id)
         if not run:
             return
+
+        decision_emitter = self._build_decision_emitter(run)
 
         await self._transition_run_to_running(run=run, emitter=emitter)
 
@@ -130,6 +152,15 @@ class SequentialExecutor:
                     run.finished_at = datetime.now(UTC)
                     emitter.emit(EventType.RUN_STATUS_CHANGED, run_id=run_id, payload={"status": "completed"})
 
+            if run.status == RunStatus.COMPLETED:
+                decision_emitter.emit(
+                    DecisionType.COMPLETION_ASSESSMENT,
+                    summary="Run completed successfully",
+                    reasoning="All pipeline steps executed without errors",
+                    confidence=1.0,
+                    risk_level=RiskLevel.LOW,
+                )
+
         except ExecutionError as exc:
             if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
                 error_message = str(exc) or "Execution failed"
@@ -140,6 +171,12 @@ class SequentialExecutor:
                     EventType.RUN_STATUS_CHANGED,
                     run_id=run_id,
                     payload={"status": "failed", "error": error_message},
+                )
+                decision_emitter.emit(
+                    DecisionType.COMPLETION_ASSESSMENT,
+                    summary="Run failed due to execution error",
+                    reasoning=error_message,
+                    risk_level=RiskLevel.HIGH,
                 )
         except Exception as exc:
             if run.status not in (RunStatus.PAUSED, RunStatus.NEEDS_CLARIFICATION, RunStatus.CANCELLED):
@@ -152,9 +189,16 @@ class SequentialExecutor:
                     run_id=run_id,
                     payload={"status": "failed", "error": error_message},
                 )
+                decision_emitter.emit(
+                    DecisionType.COMPLETION_ASSESSMENT,
+                    summary="Run failed due to unexpected error",
+                    reasoning=error_message,
+                    risk_level=RiskLevel.CRITICAL,
+                )
 
         run.updated_at = datetime.now(UTC)
         await self._persist_emitted_events(emitter=emitter, run_id=run_id)
+        await self._persist_emitted_decisions(decision_emitter=decision_emitter)
 
     async def execute_step(self, run_id: str, step_id: str, agents: dict[str, AgentSchema]) -> None:
         """Execute a single linear step without replaying the whole run."""
@@ -162,6 +206,7 @@ class SequentialExecutor:
         run = await self._get_run(run_id)
         if not run:
             return
+        decision_emitter = self._build_decision_emitter(run)
         if self._is_graph_pipeline(run):
             raise ExecutionError("Step-level execution is not supported for graph pipelines")
 
@@ -204,6 +249,7 @@ class SequentialExecutor:
                     emitter=emitter,
                     prior_outputs=prior_outputs,
                     budget_guard=budget_guard,
+                    decision_emitter=decision_emitter,
                 )
                 prior_outputs.append(
                     self._render_step_output_for_context(
@@ -263,6 +309,7 @@ class SequentialExecutor:
 
         run.updated_at = datetime.now(UTC)
         await self._persist_emitted_events(emitter=emitter, run_id=run_id)
+        await self._persist_emitted_decisions(decision_emitter=decision_emitter)
 
     async def _execute_linear_pipeline(
         self,
@@ -839,6 +886,27 @@ class SequentialExecutor:
             )
         await self.session.commit()
 
+    async def _persist_emitted_decisions(self, *, decision_emitter: DecisionEmitter) -> None:
+        for d in decision_emitter.decisions:
+            self.session.add(
+                DecisionTraceModel(
+                    id=d.id,
+                    run_id=d.run_id,
+                    step_id=d.step_id,
+                    decision_type=d.decision_type,
+                    summary=d.summary,
+                    reasoning=d.reasoning,
+                    alternatives=d.alternatives,
+                    confidence=d.confidence,
+                    risk_level=d.risk_level,
+                    context=d.context,
+                    autonomy_mode=d.autonomy_mode,
+                    created_at=d.created_at,
+                )
+            )
+        if decision_emitter.decisions:
+            await self.session.commit()
+
     def _is_graph_pipeline(self, run: RunModel) -> bool:
         pipeline = run.pipeline
         if not isinstance(pipeline, dict):
@@ -856,6 +924,7 @@ class SequentialExecutor:
         emitter: EventEmitter,
         prior_outputs: list[str],
         budget_guard: BudgetGuard | None,
+        decision_emitter: DecisionEmitter | None = None,
     ) -> str:
         run_id = run.id
         self._activate_step(step_model)
@@ -876,6 +945,22 @@ class SequentialExecutor:
             )
             raise ExecutionError(step_model.error or "Agent not found")
         step_model.agent_id = agent.id
+
+        if decision_emitter:
+            alternatives = [
+                {"agent": name, "capabilities": a.capabilities}
+                for name, a in agents.items()
+                if name != step_model.agent_name
+            ]
+            decision_emitter.emit(
+                DecisionType.AGENT_SELECTION,
+                summary=f"Selected agent '{step_model.agent_name}' for step",
+                reasoning=f"Agent '{step_model.agent_name}' assigned to execute: {step_model.instruction[:200]}",
+                step_id=step_model.id,
+                alternatives=alternatives[:5],
+                confidence=0.9,
+                risk_level=RiskLevel.LOW,
+            )
 
         policy_engine = self._build_policy_engine(agent)
         step_schema = StepSchema(
@@ -1022,6 +1107,15 @@ class SequentialExecutor:
                 run_id=run_id,
                 payload={"status": "paused", "reason": "approval_required"},
             )
+            if decision_emitter:
+                decision_emitter.emit(
+                    DecisionType.APPROVAL_REQUIRED,
+                    summary=f"Approval required for {exc.action_type}",
+                    reasoning=str(exc),
+                    step_id=step_model.id,
+                    risk_level=RiskLevel.HIGH,
+                    context={"approval_id": exc.approval_id, "action_type": exc.action_type},
+                )
             raise
         except ExecutionError as exc:
             if final_step_output:
@@ -3333,6 +3427,15 @@ class SequentialExecutor:
         try:
             resolved_max_tokens = self._resolve_step_max_tokens(agent)
             provider_kwargs = await self._resolve_agent_llm_kwargs(agent)
+            import logging as _logging
+            _llm_log = _logging.getLogger("llm_debug")
+            _llm_log.warning(
+                "LLM CALL: agent=%s model=%s provider_id=%s kwargs_keys=%s _claude_cli=%s",
+                agent.name, agent.model_profile.model_name,
+                getattr(agent, "provider_id", "N/A"),
+                list(provider_kwargs.keys()),
+                provider_kwargs.get("_claude_cli"),
+            )
             response = await self.llm.complete(
                 messages=messages,
                 model=agent.model_profile.model_name,
@@ -4161,12 +4264,18 @@ class SequentialExecutor:
                 return left < right
             return left <= right
 
-        if operator == "contains":
+        if operator in ("contains", "not_contains"):
+            search_str = str(expected)
             if isinstance(actual, str):
-                return str(expected) in actual
-            if isinstance(actual, list):
-                return expected in actual
-            return False
+                found = search_str in actual
+            elif isinstance(actual, dict):
+                # Search in stringified dict (handles nested content)
+                found = search_str in str(actual)
+            elif isinstance(actual, list):
+                found = expected in actual
+            else:
+                found = False
+            return found if operator == "contains" else not found
 
         left = self._coerce_condition_value(actual)
         right = self._coerce_condition_value(expected)

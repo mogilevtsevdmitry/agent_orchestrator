@@ -172,7 +172,7 @@ class ProviderService:
             # Prefer key stored in DB; keep env var support as fallback.
             api_key = self._resolve_provider_api_key(provider)
 
-            if provider.auth_mode == "api_key" and not api_key:
+            if provider.auth_mode == "api_key" and not api_key and provider.type != "claude_cli":
                 source_hint = "provider settings"
                 if provider.api_key_ref:
                     source_hint = f"provider settings or env var: {provider.api_key_ref}"
@@ -180,26 +180,37 @@ class ProviderService:
                     f"API key not configured in {source_hint}"
                 )
 
-            # Try to import and call litellm for a minimal completion
-            import litellm
+            # Claude CLI provider: test via subprocess ping
+            if provider.type == "claude_cli":
+                from libs.runtime.claude_cli_service import complete_via_cli
+                from libs.runtime.llm_models import LLMMessage
+                test_model = await self._resolve_test_model(provider)
+                await complete_via_cli(
+                    messages=[LLMMessage(role="user", content="Say OK")],
+                    model=test_model,
+                    max_tokens=5,
+                )
+            else:
+                # Try to import and call litellm for a minimal completion
+                import litellm
 
-            completion_config = await self.build_completion_config(provider_id=provider.id)
+                completion_config = await self.build_completion_config(provider_id=provider.id)
 
-            kwargs: dict = {
-                **completion_config,
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 5,
-                "drop_params": True,
-            }
+                kwargs: dict = {
+                    **completion_config,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 5,
+                    "drop_params": True,
+                }
 
-            try:
-                await litellm.acompletion(**kwargs)
-            except Exception as exc:
-                # Work around LiteLLM/OpenRouter param compatibility issues.
-                if provider.type == "openrouter" and "unexpected keyword argument 'usage'" in str(exc):
-                    await self._test_openrouter_models_endpoint(provider, api_key)
-                else:
-                    raise
+                try:
+                    await litellm.acompletion(**kwargs)
+                except Exception as exc:
+                    # Work around LiteLLM/OpenRouter param compatibility issues.
+                    if provider.type == "openrouter" and "unexpected keyword argument 'usage'" in str(exc):
+                        await self._test_openrouter_models_endpoint(provider, api_key)
+                    else:
+                        raise
 
             elapsed = int((datetime.now(UTC) - start).total_seconds() * 1000)
             provider.health_status = HealthStatus.HEALTHY
@@ -328,10 +339,16 @@ class ProviderService:
         resolved_model_name = await self._resolve_runtime_model(provider=provider, requested_model_name=requested_model_name)
         config: dict[str, object] = {"model": resolved_model_name}
 
+        # Claude CLI provider: bypass litellm entirely
+        if provider.type == "claude_cli":
+            config["_claude_cli"] = True
+            return config
+
         api_key = self._resolve_provider_api_key(provider)
         if api_key:
             config["api_key"] = api_key
-        if provider.base_url:
+        native_providers = ("anthropic", "openai")
+        if provider.base_url and provider.type not in native_providers:
             config["api_base"] = provider.base_url
         if provider.type == "custom":
             config["custom_llm_provider"] = "openai"
@@ -365,6 +382,7 @@ class ProviderService:
         fallback_models = {
             "openai": "gpt-4o-mini",
             "anthropic": "claude-3-5-haiku-latest",
+            "claude_cli": "sonnet",
             "ollama": "llama3.1",
         }
         fallback_model = fallback_models.get(provider.type)
@@ -392,6 +410,7 @@ class ProviderService:
             "anthropic/",
             "openrouter/",
             "ollama/",
+            "claude-cli/",
             "gemini/",
             "bedrock/",
             "azure/",
@@ -410,6 +429,8 @@ class ProviderService:
             return f"openrouter/{normalized_name}"
         if provider.type == "ollama":
             return f"ollama/{normalized_name}"
+        if provider.type == "claude_cli":
+            return f"claude-cli/{normalized_name}"
         return normalized_name
 
     @staticmethod

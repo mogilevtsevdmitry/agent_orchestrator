@@ -395,6 +395,27 @@ class EventModel(Base):
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
+class DecisionTraceModel(Base):
+    __tablename__ = "decision_traces"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    step_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    decision_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    reasoning: Mapped[str] = mapped_column(Text, nullable=False)
+    alternatives: Mapped[dict] = mapped_column(JSONB, default=list)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_level: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    context: Mapped[dict] = mapped_column(JSONB, default=dict)
+    autonomy_mode: Mapped[str] = mapped_column(String(20), default="assisted")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+
+    __table_args__ = (
+        Index("ix_decision_traces_run_created", "run_id", "created_at"),
+    )
+
+
 class KnowledgeSourceModel(Base):
     __tablename__ = "knowledge_sources"
 
