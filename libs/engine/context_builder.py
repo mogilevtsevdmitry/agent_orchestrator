@@ -83,10 +83,10 @@ class ContextBuilder:
         return messages
 
     # Max characters per prior output to avoid token overflow in long pipelines
-    _MAX_PRIOR_OUTPUT_CHARS = 6000
+    _MAX_PRIOR_OUTPUT_CHARS = 20000
 
     @staticmethod
-    def _truncate_prior_output(text: str, max_chars: int = 6000) -> str:
+    def _truncate_prior_output(text: str, max_chars: int = 20000) -> str:
         """Truncate a prior step output, keeping the beginning and end."""
         if len(text) <= max_chars:
             return text

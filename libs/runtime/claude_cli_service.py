@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from datetime import date
 
 from libs.runtime.llm_models import (
     AuthError,
@@ -59,8 +60,12 @@ async def complete_via_cli(
         "--no-session-persistence",
         "--tools", "",
     ]
+    # Inject current date so the model knows the actual year
+    date_prefix = f"Сегодня: {date.today().isoformat()}.\n\n"
     if system_prompt:
-        cmd.extend(["--system-prompt", system_prompt])
+        cmd.extend(["--system-prompt", date_prefix + system_prompt])
+    else:
+        cmd.extend(["--system-prompt", date_prefix.strip()])
 
     logger.info("Claude CLI call: model=%s, prompt_len=%d", cli_model, len(user_prompt))
 
